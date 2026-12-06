@@ -1,11 +1,19 @@
-# Bỏ qua thư mục cache của Python
+# Python cache & build outputs
 __pycache__/
 *.py[cod]
+build/
+dist/
+*.exe
+*.spec
 
-# Bỏ qua các file ảnh chụp màn hình tạm thời (quan trọng)
-screen_*.png
-screen.png
-
-# Bỏ qua thư mục môi trường ảo (nếu có)
+# Runtime sessions, certs, logs & user files
+sessions/
+current_session.json
+*.0
+*.flow
+acc_trung.txt
+acc_da_lam.txt
+tool_log.txt
+*.log
 venv/
 env/

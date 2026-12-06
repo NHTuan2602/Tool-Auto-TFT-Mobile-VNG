@@ -1,0 +1,490 @@
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import scrolledtext, ttk
+
+import tft_api_tool as core
+
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+SNIFFER_SCRIPT = os.path.join(APP_DIR, "token_sniffer.py")
+
+
+def find_mitmdump_exe() -> str:
+    cands = [
+        os.path.join(APP_DIR, "mitmproxy", "mitmdump.exe"),
+        os.path.join(APP_DIR, "mitmdump.exe"),
+        r"C:\Program Files\mitmproxy\bin\mitmdump.exe",
+        r"C:\Program Files (x86)\mitmproxy\bin\mitmdump.exe",
+    ]
+    for p in cands:
+        if os.path.exists(p):
+            return p
+    return shutil.which("mitmdump") or "mitmdump"
+
+
+MITMDUMP_EXE = find_mitmdump_exe()
+
+MODE_ONE = "1. Cay 1 tran -> Quay -> Out"
+MODE_FARM = "2. Cay N tran -> Dung"
+MODE_SPIN = "3. Chi Quay Kho Bau (API)"
+MODE_CHECK = "4. Kiem tra Token & Vi (API)"
+
+
+def get_lan_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+class TFTHybridApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("TFT Hybrid Tool (API + Multi-LD)")
+        self.root.geometry("940x600")
+        self.root.resizable(False, False)
+
+        self.stop_requested = False
+        self.login_mode_on = False
+        self.worker_threads = []
+        self.device_threads = {}  # device_id -> Thread
+        self.mitm_procs = {}  # port -> Popen
+        self.mitm_sessions = {}  # port -> session_path
+        self.banner_map = {}
+
+        self._build_ui()
+        self._check_environment()
+        self.on_scan_adb()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def _check_environment(self):
+        if not shutil.which(core.ADB_EXEC) and not os.path.exists(core.ADB_EXEC):
+            self.log(core.fmt_log("CẢNH BÁO", "Chưa tìm thấy adb.exe! Đặt adb.exe vào thư mục tool hoặc cài LDPlayer."))
+        if not shutil.which(MITMDUMP_EXE) and not os.path.exists(MITMDUMP_EXE):
+            self.log(core.fmt_log("CẢNH BÁO", "Chưa tìm thấy mitmdump.exe! Cài mitmproxy hoặc đặt vào thư mục mitmproxy\\ cạnh tool."))
+        tess = core.pytesseract.pytesseract.tesseract_cmd
+        if not shutil.which(tess) and not os.path.exists(tess):
+            self.log(core.fmt_log("CẢNH BÁO", "Chưa tìm thấy tesseract.exe! Cài Tesseract-OCR hoặc đặt vào thư mục tesseract\\ cạnh tool."))
+
+    def _build_ui(self):
+        frm = ttk.Frame(self.root, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        cfg = ttk.LabelFrame(frm, text="Cấu hình", padding=8)
+        cfg.pack(fill=tk.X, pady=(0, 8))
+
+        ttk.Label(cfg, text="Thiết bị ADB (cách nhau dấu phẩy):").grid(row=0, column=0, sticky=tk.W, padx=4, pady=4)
+        self.devices_var = tk.StringVar(value="emulator-5554")
+        ttk.Entry(cfg, textvariable=self.devices_var, width=36).grid(row=0, column=1, columnspan=2, sticky=tk.W, padx=4)
+        ttk.Button(cfg, text="Quét ADB", command=self.on_scan_adb, width=12).grid(row=0, column=3, sticky=tk.W, padx=4)
+
+        ttk.Label(cfg, text="Số trận (Chế độ 2):").grid(row=0, column=4, sticky=tk.W, padx=8)
+        self.matches_var = tk.StringVar(value="20")
+        ttk.Entry(cfg, textvariable=self.matches_var, width=8).grid(row=0, column=5, sticky=tk.W, padx=4)
+
+        ttk.Label(cfg, text="Chọn Banner quay:").grid(row=1, column=0, sticky=tk.W, padx=4, pady=4)
+        self.banner_combo_var = tk.StringVar(value="Tự động (từ khóa: chibi)")
+        self.banner_combo = ttk.Combobox(
+            cfg,
+            textvariable=self.banner_combo_var,
+            state="readonly",
+            width=34,
+            values=["Tự động (từ khóa: chibi)"],
+        )
+        self.banner_combo.grid(row=1, column=1, columnspan=2, sticky=tk.W, padx=4)
+        ttk.Button(cfg, text="Tải Banner", command=self.on_load_banners, width=12).grid(row=1, column=3, sticky=tk.W, padx=4)
+
+        ttk.Label(cfg, text="Chức năng:").grid(row=2, column=0, sticky=tk.W, padx=4, pady=4)
+        self.mode_var = tk.StringVar(value=MODE_ONE)
+        mode_cb = ttk.Combobox(
+            cfg,
+            textvariable=self.mode_var,
+            state="readonly",
+            width=34,
+            values=[MODE_ONE, MODE_FARM, MODE_SPIN, MODE_CHECK],
+        )
+        mode_cb.grid(row=2, column=1, columnspan=2, sticky=tk.W, padx=4)
+
+        self.auto_mitm_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(cfg, text="Tự bật mitmdump (8080+)", variable=self.auto_mitm_var).grid(
+            row=2, column=3, columnspan=3, sticky=tk.W, padx=4
+        )
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X, pady=(0, 8))
+        self.start_btn = ttk.Button(btns, text="Bắt đầu", command=self.on_start, width=13)
+        self.start_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.stop_btn = ttk.Button(btns, text="Dừng", command=self.on_stop, width=11, state=tk.DISABLED)
+        self.stop_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.rescan_btn = ttk.Button(btns, text="Quét Tri Ân & Chạy", command=self.on_rescan_and_run, width=19)
+        self.rescan_btn.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="Xóa Log", command=self.on_clear_log, width=10).pack(side=tk.LEFT, padx=(0, 6))
+        self.login_mode_btn = ttk.Button(
+            btns,
+            text="Chế độ Đăng nhập: TẮT",
+            command=self.on_toggle_login_mode,
+            width=28,
+        )
+        self.login_mode_btn.pack(side=tk.LEFT)
+
+        self.log_box = scrolledtext.ScrolledText(frm, height=24, state=tk.DISABLED, font=("Consolas", 9))
+        self.log_box.pack(fill=tk.BOTH, expand=True)
+
+    def log(self, msg: str):
+        try:
+            log_path = os.path.join(APP_DIR, "tool_log.txt")
+            with core.FILE_LOCK:
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(msg + "\n")
+        except Exception:
+            pass
+
+        def _append():
+            self.log_box.configure(state=tk.NORMAL)
+            self.log_box.insert(tk.END, msg + "\n")
+            self.log_box.see(tk.END)
+            self.log_box.configure(state=tk.DISABLED)
+
+        self.root.after(0, _append)
+
+    def on_clear_log(self):
+        self.log_box.configure(state=tk.NORMAL)
+        self.log_box.delete("1.0", tk.END)
+        self.log_box.configure(state=tk.DISABLED)
+
+    def on_scan_adb(self):
+        devs = core.list_adb_devices()
+        if devs:
+            self.devices_var.set(", ".join(devs))
+            self.log(core.fmt_log("ADB", f"Tìm thấy {len(devs)} giả lập: {', '.join(devs)}"))
+            self._ensure_mitm_for_current_devices()
+        else:
+            self.log(core.fmt_log("ADB", "Chưa thấy giả lập nào đang chạy."))
+
+    def on_load_banners(self):
+        def _load():
+            try:
+                devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]
+                sess_path = os.path.join(APP_DIR, "sessions", f"session_{devices[0]}.json") if devices else core.SESSION_FILE
+                if not os.path.exists(sess_path):
+                    sess_path = core.SESSION_FILE
+                sess = core.load_session_file(sess_path)
+                client = core.TFTApiClient(sess)
+                banners = client.list_treasure_banners()
+                self.banner_map = {}
+                names = ["Tự động (từ khóa: chibi)"]
+                for b in banners:
+                    label = b[2]
+                    self.banner_map[label] = b
+                    names.append(label)
+                self.root.after(0, lambda: self.banner_combo.configure(values=names))
+                self.log(core.fmt_log("KHO BÁU", f"Đã tải {len(banners)} banner đang mở."))
+            except Exception as e:
+                self.log(core.fmt_log("KHO BÁU", f"Lỗi tải banner: {e}"))
+
+        threading.Thread(target=_load, daemon=True).start()
+
+    def _is_port_open(self, port: int) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+                return True
+        except Exception:
+            return False
+
+    def _ensure_mitm_for_current_devices(self) -> dict[str, tuple[int, str]]:
+        devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]
+        if not devices:
+            devices = ["emulator-5554"]
+        return self._start_mitm_for_devices(devices)
+
+    def on_toggle_login_mode(self):
+        devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]
+        if not devices:
+            self.log(core.fmt_log("ĐĂNG NHẬP", "Chưa có thiết bị ADB."))
+            return
+
+        if not self.login_mode_on:
+            self.login_mode_on = True
+            self.login_mode_btn.configure(text="Chế độ Đăng nhập: BẬT (Tắt Proxy)")
+            for dev in devices:
+                subprocess.run(
+                    [core.ADB_EXEC, "-s", dev, "shell", "settings", "put", "global", "http_proxy", ":0"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=core.NO_WINDOW,
+                    timeout=5,
+                )
+            self.log(core.fmt_log("ĐĂNG NHẬP", f"Đã TẮT Proxy tạm trên {', '.join(devices)} -> anh đăng nhập bình thường. Vào tới sảnh thì bấm tắt nút này (hoặc bấm Bắt đầu)."))
+        else:
+            self.login_mode_on = False
+            self.login_mode_btn.configure(text="Chế độ Đăng nhập: TẮT")
+            self._start_mitm_for_devices(devices)
+            self.log(core.fmt_log("ĐĂNG NHẬP", "Đã BẬT LẠI Proxy + Cert + mitmdump để lấy token."))
+
+    def _start_mitm_for_devices(self, devices: list[str]) -> dict[str, tuple[int, str]]:
+        mapping = {}
+        exe = MITMDUMP_EXE
+        lan_ip = get_lan_ip()
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+        for idx, dev in enumerate(devices):
+            port = 8080 + idx
+            sess_path = os.path.join(APP_DIR, "sessions", f"session_{dev}.json")
+            mapping[dev] = (port, sess_path)
+
+            if self.auto_mitm_var.get() and os.path.exists(SNIFFER_SCRIPT):
+                existing = self.mitm_procs.get(port)
+                if existing and existing.poll() is None and self.mitm_sessions.get(port) == sess_path:
+                    pass
+                elif existing and existing.poll() is None:
+                    existing.terminate()
+                    existing = None
+                elif self._is_port_open(port):
+                    if port == 8080 and os.path.exists(core.SESSION_FILE):
+                        mapping[dev] = (port, core.SESSION_FILE)
+                    self.log(core.fmt_log("MITM", f"Cổng {port} đang mở sẵn -> dùng chung cho {dev}"))
+                    existing = True
+                else:
+                    existing = None
+
+                if not existing:
+                    env = os.environ.copy()
+                    env["TFT_SESSION_FILE"] = sess_path
+                    try:
+                        proc = subprocess.Popen(
+                            [
+                                exe,
+                                "-q",
+                                "-p",
+                                str(port),
+                                "--allow-hosts",
+                                r"(lol|pp)\.sgp\.pvp\.net",
+                                "-s",
+                                SNIFFER_SCRIPT,
+                            ],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            env=env,
+                            creationflags=creationflags,
+                        )
+                        self.mitm_procs[port] = proc
+                        self.mitm_sessions[port] = sess_path
+                        self.log(core.fmt_log("MITM", f"Đã bật port {port} -> {dev} ({os.path.basename(sess_path)})"))
+                        time.sleep(1.0)
+                    except Exception as e:
+                        self.log(core.fmt_log("MITM", f"Lỗi mở port {port}: {e}"))
+
+            core.ensure_system_ca_cert(dev, log_fn=self.log)
+            proxy_addr = f"{lan_ip}:{port}"
+            core.register_device_proxy(dev, proxy_addr)
+            core.set_device_proxy(dev, proxy_addr)
+        return mapping
+
+    def _stop_all_mitm(self):
+        for p in self.mitm_procs.values():
+            if p.poll() is None:
+                p.terminate()
+        self.mitm_procs.clear()
+
+    def on_start(self):
+        if any(t.is_alive() for t in self.worker_threads):
+            return
+        devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]
+        if not devices:
+            self.log(core.fmt_log("CẢNH BÁO", "Nhập ít nhất 1 thiết bị ADB."))
+            return
+
+        self.stop_requested = False
+        if self.login_mode_on:
+            self.login_mode_on = False
+            self.login_mode_btn.configure(text="Chế độ Đăng nhập: TẮT")
+        self.start_btn.configure(state=tk.DISABLED)
+        self.stop_btn.configure(state=tk.NORMAL)
+        dev_map = self._start_mitm_for_devices(devices)
+
+        self.worker_threads = []
+        self.device_threads = {}
+        mode = self.mode_var.get()
+        if mode == MODE_SPIN:
+            t = threading.Thread(target=self._run_worker, args=(devices[0], dev_map[devices[0]][1]), daemon=True)
+            self.worker_threads.append(t)
+            self.device_threads[devices[0]] = t
+            t.start()
+        else:
+            for dev in devices:
+                t = threading.Thread(target=self._run_worker, args=(dev, dev_map[dev][1]), daemon=True)
+                self.worker_threads.append(t)
+                self.device_threads[dev] = t
+                t.start()
+
+    def on_rescan_and_run(self):
+        """Sau khi đổi acc mới: quét lại tiến độ Nhiệm Vụ Tri Ân trên các giả lập đang rảnh; nếu != mục tiêu (20) thì tự chạy tiếp."""
+        devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]
+        if not devices:
+            devs = core.list_adb_devices()
+            if devs:
+                self.devices_var.set(", ".join(devs))
+                devices = devs
+            else:
+                self.log(core.fmt_log("CẢNH BÁO", "Chưa thấy thiết bị ADB để quét lại."))
+                return
+
+        self.stop_requested = False
+        if self.login_mode_on:
+            self.login_mode_on = False
+            self.login_mode_btn.configure(text="Chế độ Đăng nhập: TẮT")
+        self.start_btn.configure(state=tk.DISABLED)
+        self.stop_btn.configure(state=tk.NORMAL)
+        dev_map = self._start_mitm_for_devices(devices)
+
+        started_any = False
+        for dev in devices:
+            cur_t = self.device_threads.get(dev)
+            if cur_t and cur_t.is_alive():
+                self.log(core.fmt_log(dev, "Đang có luồng chạy sẵn -> giữ nguyên, chỉ quét các máy đã dừng/đổi acc."))
+                continue
+            t = threading.Thread(target=self._run_rescan_worker, args=(dev, dev_map[dev][1]), daemon=True)
+            self.worker_threads.append(t)
+            self.device_threads[dev] = t
+            t.start()
+            started_any = True
+
+        if not started_any and not any(t.is_alive() for t in self.worker_threads):
+            self.start_btn.configure(state=tk.NORMAL)
+            self.stop_btn.configure(state=tk.DISABLED)
+
+    def _run_rescan_worker(self, device_id: str, session_path: str):
+        try:
+            target = int(self.matches_var.get().strip() or "20")
+            client, p20 = core.refresh_account_session_and_progress(
+                device_id,
+                session_path,
+                stop_flag=lambda: self.stop_requested,
+                log_fn=self.log,
+            )
+            if self.stop_requested:
+                return
+            if p20 is not None:
+                cur, goal = p20
+                if cur != target and cur < target:
+                    self.log(
+                        core.fmt_log(
+                            device_id,
+                            f"[QUÉT LẠI] Acc {client.puuid[:8]}... đang có {cur}/{goal} trận Tri Ân (khác {target}) -> tự động chạy tiếp {target - cur} trận!",
+                        )
+                    )
+                    core.run_farm_loop(
+                        client,
+                        device_id=device_id,
+                        max_matches=target,
+                        stop_flag=lambda: self.stop_requested,
+                        log_fn=self.log,
+                    )
+                else:
+                    self.log(
+                        core.fmt_log(
+                            device_id,
+                            f"[QUÉT LẠI] Acc {client.puuid[:8]}... đã đạt {cur}/{goal} trận Tri Ân -> đủ mục tiêu {target}, không chạy thêm.",
+                        )
+                    )
+            else:
+                self.log(
+                    core.fmt_log(
+                        device_id,
+                        f"[QUÉT LẠI] Chưa đọc được Tri Ân từ API -> tự chạy Chế độ 2 ({target} trận).",
+                    )
+                )
+                core.run_farm_loop(
+                    client,
+                    device_id=device_id,
+                    max_matches=target,
+                    stop_flag=lambda: self.stop_requested,
+                    log_fn=self.log,
+                )
+        except Exception as e:
+            self.log(core.fmt_log(device_id, f"LỖI QUÉT LẠI: {e}"))
+        finally:
+            if not any(t.is_alive() for t in self.worker_threads if t is not threading.current_thread()):
+                self.root.after(0, lambda: self.start_btn.configure(state=tk.NORMAL))
+                self.root.after(0, lambda: self.stop_btn.configure(state=tk.DISABLED))
+
+    def on_stop(self):
+        self.stop_requested = True
+        self.log(core.fmt_log("APP", "Đang yêu cầu dừng tất cả luồng..."))
+
+    def _run_worker(self, device_id: str, session_path: str):
+        try:
+            session_data = core.wait_for_session_file(
+                session_path,
+                device_id=device_id,
+                stop_flag=lambda: self.stop_requested,
+                log_fn=self.log,
+            )
+            client = core.TFTApiClient(session_data, session_file=session_path)
+            sel_banner = self.banner_combo_var.get()
+            explicit_banner = self.banner_map.get(sel_banner)
+            mode = self.mode_var.get()
+
+            if mode in (MODE_CHECK, MODE_SPIN):
+                if not client.ensure_fresh_token(device_id=device_id, stop_flag=lambda: self.stop_requested, log_fn=self.log):
+                    self.log(core.fmt_log(device_id, "Chưa có token hợp lệ. Hãy chạm 1 nút ở sảnh LDPlayer."))
+                    return
+
+            if mode == MODE_CHECK:
+                tokens = client.get_treasure_tokens()
+                _, _, bname = explicit_banner or client.find_treasure_banner("chibi")
+                in_game = client.is_in_active_game()
+                p20 = core.read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=self.log)
+                tri_an = f"{p20[0]}/{p20[1]}" if p20 is not None else "N/A"
+                self.log(core.fmt_log(device_id, f"Token={tokens} | TriAn={tri_an} | InGame={in_game} | Banner={bname}"))
+            elif mode == MODE_SPIN:
+                core.run_spin_flow(client, explicit_banner=explicit_banner, log_fn=self.log)
+            elif mode == MODE_ONE:
+                core.run_single_match_spin_out(
+                    client,
+                    device_id=device_id,
+                    explicit_banner=explicit_banner,
+                    stop_flag=lambda: self.stop_requested,
+                    log_fn=self.log,
+                )
+            else:
+                matches = int(self.matches_var.get().strip() or "20")
+                core.run_farm_loop(
+                    client,
+                    device_id=device_id,
+                    max_matches=matches,
+                    stop_flag=lambda: self.stop_requested,
+                    log_fn=self.log,
+                )
+        except Exception as e:
+            self.log(core.fmt_log(device_id, f"LỖI: {e}"))
+        finally:
+            if not any(t.is_alive() for t in self.worker_threads if t is not threading.current_thread()):
+                self.root.after(0, lambda: self.start_btn.configure(state=tk.NORMAL))
+                self.root.after(0, lambda: self.stop_btn.configure(state=tk.DISABLED))
+
+    def on_close(self):
+        self.stop_requested = True
+        for dev in [d.strip() for d in self.devices_var.get().split(",") if d.strip()]:
+            core.set_device_proxy(dev, ":0")
+        self._stop_all_mitm()
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = TFTHybridApp(root)
+    root.mainloop()

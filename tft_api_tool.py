@@ -1,0 +1,1811 @@
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import uuid
+from datetime import datetime
+
+import cv2
+import numpy as np
+import pytesseract
+from curl_cffi import requests
+
+if getattr(sys, "frozen", False):
+    CURRENT_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+else:
+    CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+SESSION_FILE = os.path.join(CURRENT_DIR, "current_session.json")
+FILE_WIN = os.path.join(CURRENT_DIR, "acc_trung.txt")
+FILE_LOG = os.path.join(CURRENT_DIR, "acc_da_lam.txt")
+IMG_PATH = os.path.join(CURRENT_DIR, "img_data")
+
+
+def _find_ldplayer_adb_candidates() -> list[str]:
+    cands = [
+        os.path.join(CURRENT_DIR, "adb", "adb.exe"),
+        os.path.join(CURRENT_DIR, "adb.exe"),
+    ]
+    if os.name == "nt":
+        try:
+            import winreg
+            for root_h in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                for sub in (
+                    r"Software\leidian\LDPlayer9",
+                    r"Software\XuanZhi\LDPlayer9",
+                    r"Software\leidian\LDPlayer",
+                ):
+                    try:
+                        with winreg.OpenKey(root_h, sub) as k:
+                            inst, _ = winreg.QueryValueEx(k, "InstallDir")
+                            if inst:
+                                cands.append(os.path.join(inst, "adb.exe"))
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+    for drive in ("C", "D", "E", "F"):
+        cands.extend([
+            rf"{drive}:\LDPlayer\LDPlayer9\adb.exe",
+            rf"{drive}:\LDPlayer\adb.exe",
+            rf"{drive}:\XuanZhi\LDPlayer9\adb.exe",
+        ])
+    return cands
+
+
+def _find_tesseract_exec() -> str:
+    cands = [
+        os.path.join(CURRENT_DIR, "tesseract", "tesseract.exe"),
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    ]
+    for p in cands:
+        if os.path.exists(p):
+            return p
+    return shutil.which("tesseract") or "tesseract"
+
+
+pytesseract.pytesseract.tesseract_cmd = _find_tesseract_exec()
+
+CATALOG_PRODUCT_ID = "388c3f86-0aa2-4840-b644-91f3a9d77ad0"
+MISSIONS_PRODUCT_ID = "d1c2664a-5938-4c41-8d1b-61fd51052c22"
+DEFAULT_STORE_ID = "beb18611-ad1f-46b1-9c26-cd69979d83e2"
+DEFAULT_CATALOG_ENTRY_ID = "844b99e8-8780-4c3f-a0f4-fd6f8d378e2d"
+
+KEYWORDS_VIP = ("chibi", "ti ni", "hang hieu", "dac cap", "prestige", "unbound", "arena", "san dau")
+KEYWORDS_MEDALLION = ("mythic medallion", "medallion", "huy chuong")
+
+# Pixel-measured 1280x720 in-game coordinates (LD14)
+POS_BUY_XP = (75, 650)
+POS_SHOP_TOGGLE = (1195, 645)
+POS_SHOP_SLOTS = [(357, 150), (561, 150), (765, 150), (969, 150), (1173, 150)]
+POS_CLOSE_SHOP = (640, 420)
+POS_SETTINGS = (1085, 42)
+POS_SURRENDER = (466, 584)
+POS_CONFIRM_SURRENDER = (732, 420)
+
+ROUND_OCR_BOX = (330, 0, 530, 34)  # x1, y1, x2, y2 (fallback wide)
+ROUND_OCR_BOXES = (
+    (455, 2, 515, 34),  # shop closed (e.g. 3-6)
+    (408, 0, 475, 32),  # shop open (e.g. 3-5)
+    (330, 0, 530, 34),  # wide fallback
+)
+GOLD_OCR_BOX = (1200, 636, 1245, 670)
+POS_NHIEM_VU_TRI_AN = (1125, 455)
+POS_CUA_HANG = (180, 360)
+POS_TRO_VE = (115, 42)
+
+POPUP_TEMPLATES = (
+    ("nut_doi_anr.png", 0.80),
+    ("nut_dong_ung_dung.png", 0.80),
+    ("nut_ok_opengl.png", 0.80),
+    ("nut_ket_noi_lai.png", 0.80),
+    ("tich.png", 0.78),
+    ("nut_da_hieu.png", 0.78),
+    ("nut_da_hieu_2.png", 0.78),
+    ("nut_tiep_tuc.png", 0.80),
+    ("popup_nhan_qua.png", 0.80),
+    ("nut_bo_qua.png", 0.80),
+)
+
+READY_START_TEMPLATES = ("nut_bat_dau.png", "nut_san_sang.png")
+
+
+def get_adb_exec() -> str:
+    for p in _find_ldplayer_adb_candidates():
+        if os.path.exists(p):
+            return p
+    return shutil.which("adb") or "adb"
+
+
+ADB_EXEC = get_adb_exec()
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+FILE_LOCK = threading.Lock()
+DEVICE_PROXY_MAP: dict[str, str] = {}
+RECOVERING_DEVICES: set[str] = set()
+
+
+def register_device_proxy(device_id: str, proxy_addr: str):
+    if proxy_addr and proxy_addr not in (":0", "null", "None"):
+        DEVICE_PROXY_MAP[device_id] = proxy_addr
+
+
+def get_device_proxy(device_id: str) -> str:
+    try:
+        res = subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", "settings", "get", "global", "http_proxy"],
+            capture_output=True,
+            text=True,
+            creationflags=NO_WINDOW,
+            timeout=5,
+        )
+        val = (res.stdout or "").strip()
+        if val and val not in (":0", "null", "None"):
+            return val
+    except Exception:
+        pass
+    return ""
+
+
+def set_device_proxy(device_id: str, proxy_addr: str):
+    try:
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", "settings", "put", "global", "http_proxy", proxy_addr],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
+def disable_anr_dialog(device_id: str):
+    """Clear any debug_app flag (which blocks TFT startup) and hide background ANR popups."""
+    cmds = (
+        ["shell", "am", "clear-debug-app"],
+        ["shell", "settings", "put", "secure", "anr_show_background", "0"],
+    )
+    for args in cmds:
+        try:
+            subprocess.run(
+                [ADB_EXEC, "-s", device_id, *args],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=NO_WINDOW,
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+
+def _prepare_mitm_android_cert() -> tuple[str, str] | tuple[None, None]:
+    """Generate Android system CA filename (<md5_old_hash>.0) dynamically from the local
+    user's ~/.mitmproxy/mitmproxy-ca-cert.pem so no private CA cert needs to be shipped.
+    """
+    pem_path = os.path.join(os.path.expanduser("~"), ".mitmproxy", "mitmproxy-ca-cert.pem")
+    if os.path.exists(pem_path):
+        try:
+            from cryptography import x509
+
+            with open(pem_path, "rb") as f:
+                pem_bytes = f.read()
+            cert = x509.load_pem_x509_certificate(pem_bytes)
+            h_old = struct.unpack("<I", hashlib.md5(cert.subject.public_bytes()).digest()[:4])[0]
+            cert_name = f"{h_old:08x}.0"
+            out_dir = os.path.join(CURRENT_DIR, "sessions")
+            os.makedirs(out_dir, exist_ok=True)
+            out_path = os.path.join(out_dir, cert_name)
+            with open(out_path, "wb") as f:
+                f.write(pem_bytes)
+            return out_path, cert_name
+        except Exception:
+            pass
+
+    for fn in os.listdir(CURRENT_DIR):
+        if re.fullmatch(r"[0-9a-f]{8}\.0", fn):
+            return os.path.join(CURRENT_DIR, fn), fn
+    return None, None
+
+
+def ensure_system_ca_cert(device_id: str, log_fn=print):
+    """Ensure local mitmproxy System CA cert (<hash>.0) is bind-mounted on Android 14 LDPlayer."""
+    disable_anr_dialog(device_id)
+    cert_local, cert_name = _prepare_mitm_android_cert()
+    if not cert_local or not cert_name:
+        return
+    try:
+        chk = subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", "ls", f"/apex/com.android.conscrypt/cacerts/{cert_name}"],
+            capture_output=True,
+            text=True,
+            creationflags=NO_WINDOW,
+            timeout=10,
+        )
+        if chk.returncode == 0 and cert_name in chk.stdout:
+            return
+
+        log_fn(fmt_log("CERT", f"Đang tự cài chứng chỉ mitmproxy ({cert_name}) vào {device_id}..."))
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "push", cert_local, f"/data/local/tmp/{cert_name}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=15,
+        )
+        setup_cmd = (
+            "su -c 'setenforce 0; rm -rf /data/local/tmp/cacerts && mkdir -p /data/local/tmp/cacerts "
+            "&& cp -a /apex/com.android.conscrypt/cacerts/. /data/local/tmp/cacerts/ "
+            f"&& cp /data/local/tmp/{cert_name} /data/local/tmp/cacerts/ "
+            "&& chmod 644 /data/local/tmp/cacerts/* && chown root:root /data/local/tmp/cacerts/* "
+            "&& chcon u:object_r:system_file:s0 /data/local/tmp/cacerts /data/local/tmp/cacerts/*'"
+        )
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", setup_cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=15,
+        )
+        pids_res = subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", "pidof", "zygote", "zygote64"],
+            capture_output=True,
+            text=True,
+            creationflags=NO_WINDOW,
+            timeout=10,
+        )
+        pids = ["1"] + [p for p in pids_res.stdout.strip().split() if p.isdigit()]
+        for p in pids:
+            for target in ("/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"):
+                subprocess.run(
+                    [
+                        ADB_EXEC, "-s", device_id, "shell",
+                        f"su -c 'nsenter --mount=/proc/{p}/ns/mnt -- mount --bind /data/local/tmp/cacerts {target}'",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=NO_WINDOW,
+                    timeout=10,
+                )
+        log_fn(fmt_log("CERT", f"Đã mount xong chứng chỉ vào {device_id}!"))
+    except Exception as e:
+        log_fn(fmt_log("CERT", f"Lỗi mount chứng chỉ {device_id}: {e}"))
+
+
+def fmt_log(tag: str, msg: str) -> str:
+    now = datetime.now().strftime("%H:%M:%S")
+    return f"[{now}] [{tag}] {msg}"
+
+
+def list_adb_devices() -> list[str]:
+    try:
+        res = subprocess.run(
+            [ADB_EXEC, "devices"],
+            capture_output=True,
+            text=True,
+            creationflags=NO_WINDOW,
+            timeout=10,
+        )
+        devs = []
+        for line in res.stdout.splitlines()[1:]:
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[1] == "device":
+                devs.append(parts[0])
+        return devs
+    except Exception:
+        return []
+
+
+def adb_input_text(device_id: str, text: str):
+    safe = text.replace(" ", "%s")
+    try:
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", "input", "text", safe],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
+def adb_tap(device_id: str, x: int, y: int):
+    try:
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", "input", "tap", str(x), str(y)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
+def adb_screencap(device_id: str):
+    try:
+        res = subprocess.run(
+            [ADB_EXEC, "-s", device_id, "exec-out", "screencap", "-p"],
+            capture_output=True,
+            creationflags=NO_WINDOW,
+            timeout=10,
+        )
+        if not res.stdout:
+            return None
+        arr = np.frombuffer(res.stdout, np.uint8)
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
+def find_template(screen, template_name: str, threshold: float = 0.80):
+    tpl_path = os.path.join(IMG_PATH, template_name)
+    if screen is None or not os.path.exists(tpl_path):
+        return None
+    tpl = cv2.imread(tpl_path)
+    if tpl is None:
+        return None
+    if screen.shape[0] < tpl.shape[0] or screen.shape[1] < tpl.shape[1]:
+        return None
+    res = cv2.matchTemplate(screen, tpl, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    if max_val >= threshold:
+        h, w = tpl.shape[:2]
+        return (max_loc[0] + w // 2, max_loc[1] + h // 2)
+    return None
+
+
+def find_ready_or_start_button(screen):
+    for tpl in READY_START_TEMPLATES:
+        pos = find_template(screen, tpl)
+        if pos:
+            return pos
+    return None
+
+
+def _clean_ocr_word(text: str) -> str:
+    text = text.replace("Đ", "D").replace("đ", "d")
+    norm = unicodedata.normalize("NFKD", text)
+    ascii_only = "".join(ch for ch in norm if not unicodedata.combining(ch))
+    return re.sub(r"[^A-Z0-9]", "", ascii_only.upper())
+
+
+def find_da_hieu_ocr(screen) -> tuple[int, int] | None:
+    """Fallback tim nut 'DA HIEU' bang OCR trong vung popup (khong kich hoat khi dang o trong ban co)."""
+    if screen is None or screen.size == 0:
+        return None
+    if read_round_stage(screen) is not None:
+        return None
+    try:
+        h, w = screen.shape[:2]
+        x1, y1 = int(w * 0.33), int(h * 0.58)
+        x2, y2 = int(w * 0.72), int(h * 0.88)
+        crop = screen[y1:y2, x1:x2]
+        gray = cv2.resize(
+            cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY),
+            None,
+            fx=2,
+            fy=2,
+            interpolation=cv2.INTER_CUBIC,
+        )
+        _, th_inv = cv2.threshold(gray, 155, 255, cv2.THRESH_BINARY_INV)
+        data = pytesseract.image_to_data(
+            th_inv,
+            config="--psm 6",
+            output_type=pytesseract.Output.DICT,
+        )
+        n = len(data["text"])
+        prev_word = ""
+        prev_line = (-1, -1, -1)
+        for i in range(n):
+            raw = (data["text"][i] or "").strip()
+            if not raw:
+                continue
+            word = _clean_ocr_word(raw)
+            if not word:
+                continue
+            line_key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+            is_hieu = bool(re.fullmatch(r"H[I1L]EU", word)) or ("HIEU" in word)
+            is_da_hieu_pair = (
+                line_key == prev_line
+                and bool(re.fullmatch(r"[DBOPG0][A4]", prev_word))
+                and bool(re.match(r"^H[I1L]E", word))
+            )
+            if is_hieu or is_da_hieu_pair:
+                cx = x1 + int((data["left"][i] + data["width"][i] / 2) / 2)
+                cy = y1 + int((data["top"][i] + data["height"][i] / 2) / 2)
+                return (cx, cy)
+            prev_word = word
+            prev_line = line_key
+    except Exception:
+        return None
+    return None
+
+
+def dismiss_known_popup(device_id: str, screen, log_fn=print, stop_flag=None) -> str | None:
+    """Tu dong bam cac popup he thong / cap nhat (tich.png) / nut DA HIEU truoc khi thao tac sanh."""
+    if screen is None:
+        return None
+    for tpl, thr in POPUP_TEMPLATES:
+        pos = find_template(screen, tpl, threshold=thr)
+        if pos:
+            if tpl == "nut_ket_noi_lai.png":
+                if device_id not in RECOVERING_DEVICES:
+                    recover_login_error_with_login_mode(
+                        device_id,
+                        stop_flag=stop_flag,
+                        log_fn=log_fn,
+                    )
+                    return tpl
+                log_fn(fmt_log(device_id, "Đang ở Chế độ Đăng nhập -> bấm KẾT NỐI LẠI..."))
+                adb_tap(device_id, *pos)
+                return tpl
+            adb_tap(device_id, *pos)
+            if tpl == "nut_doi_anr.png":
+                log_fn(fmt_log(device_id, "Phát hiện bảng Không phản hồi (ANR) -> bấm Đợi..."))
+            elif tpl == "tich.png":
+                log_fn(fmt_log(device_id, "Phát hiện cập nhật -> bấm nút tích (tich.png)..."))
+            elif tpl in ("nut_da_hieu.png", "nut_da_hieu_2.png"):
+                log_fn(fmt_log(device_id, f"Phát hiện popup ĐÃ HIỂU ({tpl}) -> bấm tiếp tục..."))
+            return tpl
+
+    pos_ocr = find_da_hieu_ocr(screen)
+    if pos_ocr:
+        adb_tap(device_id, *pos_ocr)
+        log_fn(fmt_log(device_id, f"Phát hiện nút ĐÃ HIỂU (OCR {pos_ocr}) -> bấm tiếp tục..."))
+        return "ocr_da_hieu"
+
+    return None
+
+
+def recover_login_error_with_login_mode(
+    device_id: str,
+    stop_flag=None,
+    log_fn=print,
+    max_rounds: int = 3,
+    wait_sec: int = 420,
+) -> bool:
+    """Khi gặp nút KẾT NỐI LẠI (Lỗi dịch vụ đăng nhập):
+    1) Bật Chế độ Đăng nhập (tắt Proxy tạm ':0')
+    2) Reset game TFT & đợi tối đa 3 phút (180s) vào sảnh/trận
+    3) Nếu quá 3 phút chưa vào được -> reset tiếp (lặp lại)
+    4) Vào được sảnh/trận -> tự cài lại cert & bật lại Proxy cũ để lấy token.
+    """
+    pkg = "com.riotgames.league.teamfighttacticsvn"
+    act = f"{pkg}/com.epicgames.unreal.SplashActivity"
+    saved_proxy = DEVICE_PROXY_MAP.get(device_id) or get_device_proxy(device_id)
+    if saved_proxy:
+        DEVICE_PROXY_MAP[device_id] = saved_proxy
+
+    RECOVERING_DEVICES.add(device_id)
+    recovered = False
+    try:
+        set_device_proxy(device_id, ":0")
+        log_fn(
+            fmt_log(
+                device_id,
+                f"Phát hiện nút KẾT NỐI LẠI -> BẬT Chế độ Đăng nhập (tắt Proxy tạm) & reset game (đợi tối đa {wait_sec // 60} phút)...",
+            )
+        )
+        for r_idx in range(1, max_rounds + 1):
+            if stop_flag and stop_flag():
+                return False
+            try:
+                subprocess.run(
+                    [ADB_EXEC, "-s", device_id, "shell", "am", "force-stop", pkg],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=NO_WINDOW,
+                    timeout=15,
+                )
+            except Exception:
+                pass
+            time.sleep(2)
+            try:
+                subprocess.run(
+                    [ADB_EXEC, "-s", device_id, "shell", "am", "start", "-n", act],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=NO_WINDOW,
+                    timeout=15,
+                )
+            except Exception:
+                pass
+
+            wait_start = time.time()
+            while time.time() - wait_start < wait_sec:
+                if stop_flag and stop_flag():
+                    return False
+                sc = adb_screencap(device_id)
+                if is_at_lobby(sc) or read_round_stage(sc) is not None:
+                    recovered = True
+                    log_fn(fmt_log(device_id, "Đã vào sảnh/trận bằng Chế độ Đăng nhập -> tự BẬT LẠI Proxy & Cert!"))
+                    break
+                popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
+                if popup:
+                    time.sleep(3.0 if popup == "tich.png" else 2.0)
+                    continue
+                time.sleep(2.5)
+
+            if recovered:
+                break
+
+            if r_idx < max_rounds:
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"Đợi {wait_sec // 60} phút (lần {r_idx}/{max_rounds}) chưa vào được sảnh -> reset game tiếp!",
+                    )
+                )
+    finally:
+        RECOVERING_DEVICES.discard(device_id)
+        ensure_system_ca_cert(device_id, log_fn=log_fn)
+        if saved_proxy:
+            set_device_proxy(device_id, saved_proxy)
+            if not recovered:
+                log_fn(fmt_log(device_id, f"Đã bật lại Proxy {saved_proxy} sau khi kết thúc thử khôi phục đăng nhập."))
+
+    # TFT chi doc http_proxy luc khoi dong process: sau khi dang nhap xong o che do ':0',
+    # can khoi dong lai TFT 1 lan voi Proxy DANG BAT de mitmdump bat duoc token moi.
+    if recovered and saved_proxy and not (stop_flag and stop_flag()):
+        log_fn(fmt_log(device_id, "Khởi động lại TFT 1 lần với Proxy ĐANG BẬT để bắt token mới..."))
+        restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn, allow_login_recovery=False)
+    return recovered
+
+
+def is_at_lobby(screen) -> bool:
+    if screen is None:
+        return False
+    for tpl in ("nut_choi.png", "nut_bat_dau.png", "nut_san_sang.png", "nut_dau_thuong.png", "nut_choi_lai.png"):
+        if find_template(screen, tpl):
+            return True
+    return False
+
+
+def restart_tft_game(device_id: str, stop_flag=None, log_fn=print, allow_login_recovery: bool = True):
+    pkg = "com.riotgames.league.teamfighttacticsvn"
+    act = f"{pkg}/com.epicgames.unreal.SplashActivity"
+    saved_proxy = DEVICE_PROXY_MAP.get(device_id) or get_device_proxy(device_id)
+    if saved_proxy:
+        DEVICE_PROXY_MAP[device_id] = saved_proxy
+        set_device_proxy(device_id, saved_proxy)
+    log_fn(fmt_log(device_id, "Đang reset lại game TFT (giữ Proxy & Cert để bắt token mới)..."))
+    ensure_system_ca_cert(device_id, log_fn=log_fn)
+    if not allow_login_recovery:
+        RECOVERING_DEVICES.add(device_id)
+    try:
+        try:
+            subprocess.run(
+                [ADB_EXEC, "-s", device_id, "shell", "am", "force-stop", pkg],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=NO_WINDOW,
+                timeout=15,
+            )
+        except Exception:
+            pass
+        time.sleep(2)
+        try:
+            subprocess.run(
+                [ADB_EXEC, "-s", device_id, "shell", "am", "start", "-n", act],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=NO_WINDOW,
+                timeout=15,
+            )
+        except Exception:
+            pass
+        wait_start = time.time()
+        max_wait = 420
+        while time.time() - wait_start < max_wait:
+            if stop_flag and stop_flag():
+                return
+            sc = adb_screencap(device_id)
+            popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
+            if popup:
+                if popup == "tich.png":
+                    # Dang tai ban cap nhat -> gia han them thoi gian cho toi da 480s
+                    max_wait = min(max_wait + 60, 480)
+                    time.sleep(4.0)
+                elif popup == "nut_ket_noi_lai.png" and allow_login_recovery:
+                    return
+                else:
+                    time.sleep(2.0)
+                continue
+            if is_at_lobby(sc) or read_round_stage(sc) is not None:
+                log_fn(fmt_log(device_id, "Game đã khởi động lại xong."))
+                return
+            time.sleep(2.5)
+    finally:
+        if not allow_login_recovery:
+            RECOVERING_DEVICES.discard(device_id)
+
+
+def ensure_tft_foreground(device_id: str):
+    pkg = "com.riotgames.league.teamfighttacticsvn"
+    act = f"{pkg}/com.epicgames.unreal.SplashActivity"
+    try:
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", "am", "start", "-n", act],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
+def clear_post_match_and_refresh_ui(device_id: str, log_fn=print, stop_flag=None) -> str | None:
+    """Dismiss post-match/update/Da-Hieu popups and tap lobby Play/Mode buttons (never Treasure Realms)."""
+    sc = adb_screencap(device_id)
+    popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
+    if popup:
+        return popup
+    pos_cl = find_template(sc, "nut_choi_lai.png")
+    if pos_cl:
+        adb_tap(device_id, *pos_cl)
+        return None
+    pos_dt = find_template(sc, "nut_dau_thuong.png")
+    if pos_dt:
+        adb_tap(device_id, pos_dt[0], pos_dt[1] - 80)
+        return None
+    pos_choi = find_template(sc, "nut_choi.png")
+    if pos_choi:
+        adb_tap(device_id, *pos_choi)
+        return None
+    pos_bd = find_ready_or_start_button(sc)
+    if pos_bd:
+        adb_tap(device_id, *pos_bd)
+        return None
+    ensure_tft_foreground(device_id)
+    return None
+
+
+def wait_for_session_file(path: str = SESSION_FILE, device_id: str | None = None, stop_flag=None, log_fn=print) -> dict:
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("bearer"):
+                return data
+        except Exception:
+            pass
+    tag = device_id or "TOKEN"
+    log_fn(fmt_log(tag, "Chưa có session -> tự thao tác sảnh để lấy token..."))
+    start_t = time.time()
+    while time.time() - start_t < 90:
+        if stop_flag and stop_flag():
+            raise RuntimeError("Đã dừng khi chờ lấy session.")
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if data.get("bearer"):
+                    return data
+            except Exception:
+                pass
+        if device_id:
+            popup = clear_post_match_and_refresh_ui(device_id, log_fn=log_fn, stop_flag=stop_flag)
+            if popup == "nut_ket_noi_lai.png":
+                start_t = time.time()
+                continue
+        time.sleep(2.5)
+    raise FileNotFoundError(f"Chưa có {path}. Hãy kiểm tra proxy/mitmdump.")
+
+
+def read_round_stage(screen) -> tuple[int, int] | None:
+    if screen is None:
+        return None
+    for x1, y1, x2, y2 in ROUND_OCR_BOXES:
+        crop = screen[y1:y2, x1:x2]
+        if crop is None or crop.size == 0:
+            continue
+        gray = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+        _, th_inv = cv2.threshold(gray, 150, 255, cv2.THRESH_BINARY_INV)
+        txt = pytesseract.image_to_string(
+            th_inv,
+            config="--psm 7 -c tessedit_char_whitelist=0123456789-",
+        ).strip()
+        m = re.search(r"([1-6])-([1-7])", txt)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return None
+
+
+def read_gold(screen) -> int | None:
+    if screen is None:
+        return None
+    x1, y1, x2, y2 = GOLD_OCR_BOX
+    crop = screen[y1:y2, x1:x2]
+    gray = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    _, th_inv = cv2.threshold(gray, 185, 255, cv2.THRESH_BINARY_INV)
+    txt = pytesseract.image_to_string(th_inv, config="--psm 7 -c tessedit_char_whitelist=0123456789").strip()
+    if txt.isdigit():
+        val = int(txt)
+        if val <= 200:
+            return val
+    return None
+
+
+def decode_jwt_payload(token: str) -> dict:
+    parts = token.split(".")
+    if len(parts) < 2:
+        return {}
+    pad = "=" * (-len(parts[1]) % 4)
+    return json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode("utf-8"))
+
+
+class TFTApiClient:
+    def __init__(self, session_data: dict, session_file: str = SESSION_FILE):
+        self.session_file = session_file
+        self.bearer = session_data["bearer"]
+        self.puuid = session_data["puuid"]
+        self.account_id = session_data["account_id"]
+        self.region = session_data.get("region", "VN2")
+        self.exp = int(session_data.get("exp", 0))
+        self.host = session_data.get("host", "https://vn2-red.lol.sgp.pvp.net")
+        self.user_agent = session_data.get(
+            "user_agent",
+            "TFT/Shipping.rls-19.1.0.6045507 (http-eventloop) Android/14",
+        )
+        self.user_info_token = session_data.get("user_info_token", "")
+        self.leagues_token = session_data.get("leagues_token", "")
+        self.pp_bearer = session_data.get("pp_bearer", "")
+        self.pp_exp = int(session_data.get("pp_exp", 0) or 0)
+        self.pp_host = session_data.get("pp_host", "https://apse1-red.pp.sgp.pvp.net")
+        self.product_registrations = session_data.get("product_registrations") or {
+            "tft": {
+                "gameClientVersion": "rls-19.1.0.6064718.Set19.Shipping.live",
+                "meetsMinSpec": True,
+                "mobileClient": True,
+            }
+        }
+        self.http = requests.Session(impersonate="chrome124")
+
+    def _headers(self) -> dict:
+        return {
+            "Authorization": f"Bearer {self.bearer}",
+            "Content-Type": "application/json",
+            "User-Agent": self.user_agent,
+        }
+
+    def _raise_with_body(self, resp):
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code} ({resp.url.split('?')[0]}): {resp.text[:300]}")
+
+    def refresh_from_disk(self) -> bool:
+        candidates = [
+            os.path.join(CURRENT_DIR, "sessions", f"{self.puuid}.json"),
+            self.session_file,
+        ]
+        for path in candidates:
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if data.get("puuid") == self.puuid:
+                    updated = False
+                    if int(data.get("exp", 0)) > self.exp:
+                        self.bearer = data["bearer"]
+                        self.account_id = data["account_id"]
+                        self.exp = int(data["exp"])
+                        self.host = data.get("host", self.host)
+                        updated = True
+                    if data.get("user_info_token") and not self.user_info_token:
+                        self.user_info_token = data["user_info_token"]
+                        updated = True
+                    if data.get("leagues_token") and not self.leagues_token:
+                        self.leagues_token = data["leagues_token"]
+                        updated = True
+                    if data.get("product_registrations"):
+                        self.product_registrations = data["product_registrations"]
+                    if data.get("pp_bearer") and int(data.get("pp_exp", 0) or 0) >= self.pp_exp:
+                        self.pp_bearer = data["pp_bearer"]
+                        self.pp_exp = int(data.get("pp_exp", 0) or 0)
+                        self.pp_host = data.get("pp_host", self.pp_host)
+                        updated = True
+                    if updated:
+                        return True
+            except Exception:
+                continue
+        return False
+
+    def is_expired(self, buffer_sec: int = 15) -> bool:
+        return time.time() >= (self.exp - buffer_sec)
+
+    def ensure_fresh_token(self, device_id: str | None = None, stop_flag=None, log_fn=print) -> bool:
+        self.refresh_from_disk()
+        if not self.is_expired():
+            return True
+        tag = device_id or "TOKEN"
+        log_fn(fmt_log(tag, "Token sắp/đã hết hạn -> tự thao tác sảnh để lấy token mới..."))
+        wait_t = time.time()
+        step = 0
+        while time.time() - wait_t < 90:
+            if stop_flag and stop_flag():
+                return False
+            if self.refresh_from_disk() and not self.is_expired():
+                log_fn(fmt_log(tag, "Đã nhận token mới!"))
+                return True
+            if device_id and step % 2 == 0:
+                clear_post_match_and_refresh_ui(device_id, log_fn=log_fn)
+            step += 1
+            time.sleep(2)
+        return False
+
+    def get_treasure_tokens(self) -> int:
+        url = (
+            f"{self.host}/lolinventoryservice-ledge/v1/walletsbalances"
+            f"?puuid={self.puuid}&accountId={self.account_id}&signed=true"
+            f"&currencyTypes=TFT_TREASURE_TROVE_TOKEN"
+        )
+        resp = self.http.get(url, headers=self._headers(), timeout=15)
+        self._raise_with_body(resp)
+        jwt_str = resp.json().get("data", {}).get("balancesJwt", "")
+        if not jwt_str:
+            return 0
+        balances = decode_jwt_payload(jwt_str).get("balances", {})
+        return int(balances.get("TFT_TREASURE_TROVE_TOKEN", 0))
+
+    def list_treasure_banners(self) -> list[tuple[str, str, str]]:
+        url = f"{self.host}/catalog/v1/products/{CATALOG_PRODUCT_ID}/stores"
+        resp = self.http.get(url, headers=self._headers(), timeout=15)
+        if resp.status_code != 200:
+            return [(DEFAULT_STORE_ID, DEFAULT_CATALOG_ENTRY_ID, "default-fallback")]
+        banners = []
+        seen = set()
+        for store in resp.json().get("data", []):
+            store_id = store.get("id", "")
+            for entry in store.get("catalogEntries", []):
+                entry_id = entry.get("id", "")
+                name = entry.get("name", "")
+                for u in entry.get("purchaseUnits", []):
+                    for opt in u.get("paymentOptions", []):
+                        if opt.get("key") == "0-Treasure Tokens" and entry_id not in seen:
+                            seen.add(entry_id)
+                            banners.append((store_id, entry_id, name))
+        return banners or [(DEFAULT_STORE_ID, DEFAULT_CATALOG_ENTRY_ID, "default-fallback")]
+
+    def find_treasure_banner(self, keyword: str = "chibi") -> tuple[str, str, str]:
+        banners = self.list_treasure_banners()
+        for store_id, entry_id, name in banners:
+            if keyword.lower() in name.lower():
+                return store_id, entry_id, name
+        return banners[0]
+
+    def spin_treasure_realm(self, quantity: int, store_id: str, catalog_entry_id: str) -> list[dict]:
+        url = f"{self.host}/catalog/v1/products/{CATALOG_PRODUCT_ID}/purchases"
+        body = {
+            "storeId": store_id,
+            "catalogEntryId": catalog_entry_id,
+            "idempotencyId": str(uuid.uuid4()),
+            "paymentOptionsKeys": ["0-Treasure Tokens"],
+            "quantity": quantity,
+            "source": "tft.mobile.store",
+        }
+        resp = self.http.post(url, headers=self._headers(), json=body, timeout=20)
+        self._raise_with_body(resp)
+        data = resp.json().get("data", {})
+        rewards = []
+        for unit in data.get("purchaseUnits", []):
+            rolls = unit.get("fulfillment", {}).get("results", {}).get("rolls", [])
+            for roll in rolls:
+                for rf in roll.get("rolledFulfillments", []):
+                    node_name = rf.get("nodeName", "")
+                    if not node_name:
+                        continue
+                    low = node_name.lower()
+                    if any(ig in low for ig in ("counter", "progression update")):
+                        continue
+                    delta = rf.get("fulfillment", {}).get("delta", 1)
+                    rewards.append({"name": node_name, "delta": delta})
+        return rewards
+
+    def get_summoner_jwt(self) -> str:
+        url = f"{self.host}/summoner-ledge/v1/regions/{self.region}/summoners/puuid/{self.puuid}/jwt"
+        resp = self.http.get(url, headers=self._headers(), timeout=15)
+        self._raise_with_body(resp)
+        txt = resp.text.strip()
+        if txt.startswith('"') and txt.endswith('"'):
+            return json.loads(txt)
+        return txt
+
+    def get_leagues_jwt(self) -> str:
+        if self.leagues_token:
+            return self.leagues_token
+        url = f"{self.host}/leagues-ledge/v2/signedRankedStats"
+        resp = self.http.get(url, headers=self._headers(), timeout=15)
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("jwt"):
+                return data["jwt"]
+        return ""
+
+    def get_existing_party_info(self) -> dict:
+        url = f"{self.host}/parties-ledge/v1/players/{self.puuid}"
+        resp = self.http.get(url, headers=self._headers(), timeout=15)
+        if resp.status_code == 200:
+            return resp.json().get("currentParty") or {}
+        return {}
+
+    def get_existing_party(self) -> str:
+        return self.get_existing_party_info().get("partyId", "")
+
+    def leave_party(self, party_id: str) -> str:
+        if not party_id:
+            return ""
+        url = f"{self.host}/parties-ledge/v1/parties/{party_id}/members/{self.puuid}/role"
+        resp = self.http.put(url, headers=self._headers(), json="DECLINED", timeout=15)
+        if resp.status_code == 200:
+            return (resp.json().get("currentParty") or {}).get("partyId", "")
+        return ""
+
+    def register_party(self) -> str:
+        existing = self.get_existing_party()
+        if existing:
+            return existing
+
+        self.refresh_from_disk()
+        if not self.user_info_token:
+            raise RuntimeError(
+                "Chưa có userInfoToken — hãy bấm nút Chơi / mở lại game trên LDPlayer 1 lần để mitmdump bắt token!"
+            )
+
+        summ_tok = self.get_summoner_jwt()
+        leagues_tok = self.get_leagues_jwt()
+        player_tokens = {
+            "summonerToken": summ_tok,
+            "userInfoToken": self.user_info_token,
+        }
+        if leagues_tok:
+            player_tokens["leaguesToken"] = leagues_tok
+
+        url = f"{self.host}/parties-ledge/v1/players/{self.puuid}"
+        body = {
+            "accountId": int(self.account_id),
+            "blockedSummoners": [],
+            "createdAt": 0,
+            "currentParty": {
+                "activeRestrictions": {"gatekeeperRestrictions": []},
+                "activityLocked": False,
+                "activityResumeUtcMillis": 0,
+                "activityStartedUtcMillis": 0,
+                "chat": {"jid": "", "mucJwtDto": {"jwt": "", "channelClaim": "", "domain": "", "targetRegion": ""}},
+                "eligibilityHash": 0,
+                "eligibilityRestrictions": [],
+                "eligibilityWarnings": [],
+                "gameMode": {"queueId": 0, "maxPartySize": 0, "gameCustomization": {}, "gameType": ""},
+                "maxPartySize": 0,
+                "partyId": "",
+                "partyType": "",
+                "platformId": "",
+                "players": [],
+                "version": 0,
+            },
+            "eligibilityHash": 0,
+            "parties": [],
+            "platformId": self.region,
+            "puuid": self.puuid,
+            "registration": {
+                "gameClientVersion": "",
+                "inventoryToken": "",
+                "inventoryTokens": [],
+                "leaguesTierRankToken": "",
+                "mobileClient": False,
+                "rankedOverviewToken": "",
+                "simpleInventoryToken": "",
+                "summonerToken": "",
+                "playerTokens": {},
+            },
+            "multiProductRegistration": {
+                "simpleInventoryToken": "",
+                "inventoryTokens": [],
+                "playerTokens": player_tokens,
+                "productRegistrations": self.product_registrations,
+            },
+        }
+        resp = self.http.put(url, headers=self._headers(), json=body, timeout=15)
+        self._raise_with_body(resp)
+        return resp.json().get("currentParty", {}).get("partyId", "")
+
+    def set_gamemode(self, party_id: str, queue_id: int = 1090) -> dict:
+        url = f"{self.host}/parties-ledge/v1/parties/{party_id}/gamemode"
+        body = {"queueId": queue_id, "maxPartySize": 8, "gameCustomization": {}, "gameType": ""}
+        resp = self.http.put(url, headers=self._headers(), json=body, timeout=15)
+        self._raise_with_body(resp)
+        return resp.json()
+
+    def set_ready(self, party_id: str, ready: bool = True):
+        url = f"{self.host}/parties-ledge/v1/parties/{party_id}/members/{self.puuid}/ready"
+        resp = self.http.put(url, headers=self._headers(), json=ready, timeout=15)
+        self._raise_with_body(resp)
+
+    def start_matchmaking(self, party_id: str) -> dict:
+        url = f"{self.host}/parties-ledge/v1/parties/{party_id}/members/{self.puuid}/startAction"
+        resp = self.http.post(url, headers=self._headers(), json={}, timeout=15)
+        self._raise_with_body(resp)
+        return resp.json()
+
+    def accept_match(self) -> bool:
+        try:
+            url = f"{self.host}/team-builder-ledge/v3/indicateAfkReadiness"
+            body = {
+                "additionalInventoryJWT": "",
+                "afkReady": True,
+                "initialSpellIds": [],
+                "lastSelectedSkinIdByChampionId": {},
+                "simplifiedInventoryJWT": "",
+            }
+            resp = self.http.post(url, headers=self._headers(), json=body, timeout=15)
+            if resp.status_code != 200:
+                return False
+            phase = (resp.json().get("payload") or {}).get("phaseName", "")
+            return phase == "AFK_CHECK"
+        except Exception:
+            return False
+
+    def is_in_active_game(self) -> bool | None:
+        self.refresh_from_disk()
+        if self.is_expired(buffer_sec=5):
+            return None
+        try:
+            url = f"{self.host}/gsm/v1/ledge/region/{self.region}/puuid/{self.puuid}"
+            resp = self.http.get(url, headers=self._headers(), timeout=15)
+            if resp.status_code == 401:
+                return None
+            return resp.status_code == 200
+        except Exception:
+            return None
+
+    def unregister_party(self) -> int:
+        try:
+            url = f"{self.host}/parties-ledge/v1/players/{self.puuid}/unregister"
+            resp = self.http.post(url, headers=self._headers(), timeout=15)
+            return resp.status_code
+        except Exception:
+            return 0
+
+    def get_appreciation_progress(self) -> dict | None:
+        """Read exact Appreciation Missions progress via Riot PP API (WelcomeBack_Play1Game / WelcomeBack_Play20Games)."""
+        self.refresh_from_disk()
+        if not self.pp_bearer or time.time() >= (self.pp_exp - 10):
+            return None
+        try:
+            url = f"{self.pp_host}/missions/public/v1/product/{MISSIONS_PRODUCT_ID}/missions/tags?includeRewards=true"
+            hdr = {
+                "Authorization": f"Bearer {self.pp_bearer}",
+                "Content-Type": "application/json",
+                "User-Agent": self.user_agent,
+            }
+            resp = self.http.post(url, headers=hdr, json={"tags": ["TFT"]}, timeout=15)
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            res = {}
+            for ser in data.get("series", []):
+                for m in ser.get("missions", []):
+                    st = m.get("status", "")
+                    for o in m.get("objectives", []):
+                        sid = o.get("statId", "")
+                        if sid == "WelcomeBack_Play20Games":
+                            res["play20"] = (int(o.get("currentValue", 0)), int(o.get("goal", 20)), st)
+                        elif sid == "WelcomeBack_Play1Game":
+                            res["play1"] = (int(o.get("currentValue", 0)), int(o.get("goal", 1)), st)
+            return res or None
+        except Exception:
+            return None
+
+
+def classify_reward(name: str) -> str:
+    low = name.lower()
+    if "realm crystal" in low:
+        return "SKIP"
+    if any(k in low for k in KEYWORDS_VIP):
+        return "HIEM"
+    if any(k in low for k in KEYWORDS_MEDALLION):
+        return "HUYCHUONG"
+    return "LINHTHU"
+
+
+def log_results(puuid: str, rewards: list[dict], log_fn=print):
+    ts = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
+    summary = ", ".join(f"{r['name']} x{r['delta']}" for r in rewards) or "Không có vật phẩm"
+    with FILE_LOCK:
+        with open(FILE_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{puuid} | API_SPIN | {summary} | {ts}\n")
+
+        vip_hits = [r["name"] for r in rewards if classify_reward(r["name"]) in ("HIEM", "HUYCHUONG")]
+        if vip_hits:
+            with open(FILE_WIN, "a", encoding="utf-8") as f:
+                f.write(f"{puuid} | {', '.join(vip_hits)} | {ts}\n")
+            log_fn(fmt_log("TRÚNG HIẾM", f"Đã lưu vào acc_trung.txt: {', '.join(vip_hits)}"))
+
+
+def run_spin_flow(
+    client: TFTApiClient,
+    banner_keyword: str = "chibi",
+    explicit_banner: tuple[str, str, str] | None = None,
+    log_fn=print,
+):
+    tokens = client.get_treasure_tokens()
+    log_fn(fmt_log("KHO BÁU", f"Số dư: {tokens} Token (acc={client.puuid[:8]}...)"))
+    if tokens < 50:
+        log_fn(fmt_log("KHO BÁU", "Không đủ 50 Token -> bỏ qua quay."))
+        return
+
+    if explicit_banner:
+        store_id, entry_id, banner_name = explicit_banner
+    else:
+        store_id, entry_id, banner_name = client.find_treasure_banner(banner_keyword)
+    log_fn(fmt_log("KHO BÁU", f"Banner: {banner_name}"))
+
+    all_rewards = []
+    while tokens >= 50:
+        qty = 10 if tokens >= 500 else 1
+        log_fn(fmt_log("KHO BÁU", f"Đang quay x{qty} (còn {tokens} Token)..."))
+        rewards = client.spin_treasure_realm(qty, store_id, entry_id)
+        all_rewards.extend(rewards)
+        for r in rewards:
+            tag = classify_reward(r["name"])
+            if tag != "SKIP":
+                log_fn(fmt_log("KHO BÁU", f"  + [{tag}] {r['name']} x{r['delta']}"))
+        tokens = client.get_treasure_tokens()
+        time.sleep(0.5)
+
+    log_results(client.puuid, all_rewards, log_fn=log_fn)
+
+
+def buy_5_champs_and_xp_until_broke(device_id: str, log_fn=print):
+    """At round 2-7+: ensure shop is OPEN (never toggle-close an already open shop!) -> buy 5 cards -> spam Mua XP until gold < 4."""
+    log_fn(fmt_log(device_id, "Mở shop & mua 5 ô tướng..."))
+    for _ in range(2):
+        sc = adb_screencap(device_id)
+        if find_template(sc, "nut_cai_dat.png", threshold=0.78) is None:
+            # Icon Cai dat bi cua hang che -> shop dang MO san, khong bam POS_SHOP_TOGGLE
+            break
+        adb_tap(device_id, *POS_SHOP_TOGGLE)
+        time.sleep(0.7)
+
+    for sx, sy in POS_SHOP_SLOTS:
+        adb_tap(device_id, sx, sy)
+        time.sleep(0.28)
+
+    time.sleep(0.5)
+    none_hits = 0
+    for _ in range(15):
+        sc = adb_screencap(device_id)
+        gold = read_gold(sc)
+        if gold is not None and gold < 4:
+            log_fn(fmt_log(device_id, f"Còn {gold} vàng (<4) -> dừng mua XP."))
+            break
+        if gold is None:
+            none_hits += 1
+            for _ in range(3):
+                adb_tap(device_id, *POS_BUY_XP)
+                time.sleep(0.22)
+            if none_hits >= 2:
+                break
+            time.sleep(0.5)
+            continue
+        none_hits = 0
+        taps = min(gold // 4, 12)
+        log_fn(fmt_log(device_id, f"Còn {gold} vàng -> bấm Mua XP x{taps}..."))
+        for _ in range(taps):
+            adb_tap(device_id, *POS_BUY_XP)
+            time.sleep(0.22)
+        time.sleep(0.4)
+
+
+def trigger_surrender(device_id: str, log_fn=print):
+    log_fn(fmt_log(device_id, "Đóng shop -> Cài đặt -> Đầu hàng -> Xác nhận..."))
+    pos_cfg = None
+    for _ in range(3):
+        sc = adb_screencap(device_id)
+        pos_cfg = find_template(sc, "nut_cai_dat.png", threshold=0.78)
+        if pos_cfg:
+            break
+        adb_tap(device_id, *POS_CLOSE_SHOP)
+        time.sleep(0.5)
+    adb_tap(device_id, *(pos_cfg or POS_SETTINGS))
+    time.sleep(1.0)
+    adb_tap(device_id, *POS_SURRENDER)
+    time.sleep(1.0)
+    adb_tap(device_id, *POS_CONFIRM_SURRENDER)
+
+
+def play_match_until_gg(
+    device_id: str,
+    client: TFTApiClient,
+    stop_flag=None,
+    log_fn=print,
+) -> bool:
+    """Return True ONLY if the match reached target round, bought champs + XP,
+    triggered surrender, and exited cleanly before the 15-minute timeout.
+    """
+    log_fn(fmt_log(device_id, "Đã vào trận -> AFK chờ tới vòng 2-7..."))
+    acted = False
+    completed_valid = False
+    last_stage = None
+    target_stage_hits = 0
+    inactive_hits = 0
+    anr_hits = 0
+    ocr_popup_hits = 0
+    last_gg_try = 0.0
+    restarted_once = False
+    match_start = time.time()
+
+    while True:
+        if stop_flag and stop_flag():
+            return False
+
+        screen = adb_screencap(device_id)
+        if find_template(screen, "nut_doi_anr.png"):
+            anr_hits += 1
+            if anr_hits >= 5:
+                log_fn(fmt_log(device_id, "ANR lặp 5 lần liên tiếp -> khởi động lại game TFT!"))
+                anr_hits = 0
+                restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                continue
+            dismiss_known_popup(device_id, screen, log_fn=log_fn)
+            time.sleep(2)
+            continue
+        anr_hits = 0
+
+        # Tranh thoat som sai khi API tra False thoang qua
+        game_state = client.is_in_active_game()
+        if game_state is False:
+            inactive_hits += 1
+            if acted and inactive_hits >= 2:
+                completed_valid = True
+                break
+            if not acted and (time.time() - match_start > 240) and inactive_hits >= 3:
+                log_fn(fmt_log(device_id, "Trận không còn hoạt động (chưa mua tướng/XP) -> về sảnh, không tính trận."))
+                break
+        elif game_state is True:
+            inactive_hits = 0
+
+        if acted and dismiss_known_popup(device_id, screen, log_fn=log_fn):
+            time.sleep(2)
+            continue
+
+        if is_at_lobby(screen) and (acted or time.time() - match_start > 60):
+            if acted:
+                completed_valid = True
+            log_fn(fmt_log(device_id, "Đã về sảnh chờ."))
+            break
+
+        if not acted:
+            # Doc so vong truc tiep (ho tro ca khi shop dang mo lan dong)
+            stage_info = read_round_stage(screen)
+            if stage_info is None:
+                # Neu chua thay so vong va co popup cap nhat/Da hieu chen ngang -> bam bo qua
+                if last_stage is None and (time.time() - match_start > 30) and ocr_popup_hits < 3:
+                    popup = dismiss_known_popup(device_id, screen, log_fn=log_fn)
+                    if popup:
+                        if popup == "ocr_da_hieu":
+                            ocr_popup_hits += 1
+                        time.sleep(2)
+                        continue
+
+                adb_tap(device_id, *POS_CLOSE_SHOP)
+                time.sleep(0.4)
+                screen = adb_screencap(device_id)
+                if find_template(screen, "nut_doi_anr.png"):
+                    anr_hits += 1
+                    dismiss_known_popup(device_id, screen, log_fn=log_fn)
+                    time.sleep(2)
+                    continue
+                stage_info = read_round_stage(screen)
+
+            if stage_info:
+                if stage_info != last_stage:
+                    last_stage = stage_info
+                    log_fn(fmt_log(device_id, f"Vòng đấu hiện tại: {stage_info[0]}-{stage_info[1]}"))
+                if stage_info >= (2, 7):
+                    target_stage_hits += 1
+                    if target_stage_hits >= 2:
+                        buy_5_champs_and_xp_until_broke(device_id, log_fn=log_fn)
+                        log_fn(fmt_log(device_id, "Chờ hết giao tranh (30s)..."))
+                        for _ in range(30):
+                            if stop_flag and stop_flag():
+                                return False
+                            time.sleep(1)
+                        trigger_surrender(device_id, log_fn=log_fn)
+                        acted = True
+                        last_gg_try = time.time()
+                        time.sleep(2)
+                        continue
+                else:
+                    target_stage_hits = 0
+            elif last_stage is None and not restarted_once and (time.time() - match_start > 600):
+                log_fn(fmt_log(device_id, "Vào trận quá 10 phút chưa thấy số vòng -> reset game!"))
+                restarted_once = True
+                restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                match_start = time.time()
+                continue
+        else:
+            # Kiem tra moi 2 giay de dau hang nhanh sau khi da mua tuong + mua XP (acted=True)
+            if time.time() - last_gg_try >= 2.0 and read_round_stage(screen) is not None:
+                log_fn(fmt_log(device_id, "Vẫn còn trong bàn cờ -> đóng shop & bấm lại Đầu hàng..."))
+                trigger_surrender(device_id, log_fn=log_fn)
+                last_gg_try = time.time()
+
+        if time.time() - match_start > 900:
+            log_fn(fmt_log(device_id, "Quá 15 phút trong trận -> ép Đầu hàng (KHÔNG tính trận này)..."))
+            trigger_surrender(device_id, log_fn=log_fn)
+            completed_valid = False
+            break
+
+        time.sleep(2 if acted else 4)
+
+    # Cho thoat han tran & ve sanh truoc khi tra ve (tranh vao nham lai tran cu)
+    for _ in range(22):
+        if stop_flag and stop_flag():
+            return False
+        sc = adb_screencap(device_id)
+        if dismiss_known_popup(device_id, sc, log_fn=log_fn):
+            time.sleep(2)
+            continue
+        if is_at_lobby(sc) and (client.is_in_active_game() is not True):
+            break
+        time.sleep(2)
+
+    return completed_valid
+
+
+def queue_and_enter_match(
+    device_id: str,
+    client: TFTApiClient,
+    match_label: str,
+    queue_id: int = 1090,
+    stop_flag=None,
+    log_fn=print,
+) -> bool:
+    """Create Normal TFT lobby & start matchmaking via UI taps (CHƠI -> ĐẤU THƯỜNG -> BẮT ĐẦU/SẴN SÀNG)
+    so the game client automatically refreshes Bearer + userInfoToken every match.
+    """
+    for attempt in range(1, 6):
+        if stop_flag and stop_flag():
+            return False
+
+        log_fn(fmt_log(device_id, f"[{match_label}] Tự bấm CHƠI -> ĐẤU THƯỜNG -> BẮT ĐẦU..."))
+        started_queue = False
+        ui_start = time.time()
+        ui_timeout = 150
+        unknown_hits = 0
+        choi_stuck_hits = 0
+        anr_hits = 0
+
+        while time.time() - ui_start < ui_timeout:
+            if stop_flag and stop_flag():
+                return False
+            client.refresh_from_disk()
+            if client.is_in_active_game() is True:
+                return True
+
+            sc = adb_screencap(device_id)
+
+            # Neu thuc te dang o trong ban co roi thi vao luon play_match_until_gg
+            if not is_at_lobby(sc) and read_round_stage(sc) is not None:
+                return True
+
+            # Uu tien tat popup he thong / cap nhat (tich.png) / DA HIEU truoc nut CHOI
+            popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
+            if popup:
+                unknown_hits = 0
+                choi_stuck_hits = 0
+                if popup == "nut_ket_noi_lai.png":
+                    ui_start = time.time()
+                    time.sleep(2.0)
+                    continue
+                if popup == "nut_doi_anr.png":
+                    anr_hits += 1
+                    if anr_hits >= 5:
+                        log_fn(fmt_log(device_id, f"[{match_label}] ANR lặp 5 lần ở sảnh -> khởi động lại game TFT!"))
+                        anr_hits = 0
+                        restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                        continue
+                else:
+                    anr_hits = 0
+                if popup == "tich.png":
+                    ui_timeout = min(ui_timeout + 90, 210)
+                    time.sleep(4.0)
+                else:
+                    time.sleep(1.8)
+                continue
+            anr_hits = 0
+
+            pos_cl = find_template(sc, "nut_choi_lai.png")
+            if pos_cl:
+                unknown_hits = 0
+                choi_stuck_hits = 0
+                if find_template(sc, "label_dau_thuong.png"):
+                    adb_tap(device_id, *pos_cl)
+                else:
+                    adb_tap(device_id, 85, 36)
+                time.sleep(2.0)
+                continue
+
+            pos_dt = find_template(sc, "nut_dau_thuong.png")
+            if pos_dt:
+                unknown_hits = 0
+                choi_stuck_hits = 0
+                adb_tap(device_id, pos_dt[0], pos_dt[1] - 80)
+                time.sleep(1.8)
+                continue
+
+            pos_choi = find_template(sc, "nut_choi.png")
+            if pos_choi:
+                unknown_hits = 0
+                choi_stuck_hits += 1
+                adb_tap(device_id, *pos_choi)
+                time.sleep(1.8)
+                if choi_stuck_hits >= 6:
+                    log_fn(fmt_log(device_id, f"[{match_label}] Bấm CHƠI lặp {choi_stuck_hits} lần không chuyển -> kẹt sảnh!"))
+                    break
+                continue
+
+            pos_bd = find_ready_or_start_button(sc)
+            if pos_bd:
+                unknown_hits = 0
+                choi_stuck_hits = 0
+                if not find_template(sc, "label_dau_thuong.png"):
+                    log_fn(fmt_log(device_id, f"[{match_label}] Nhầm sang chế độ khác -> quay lại chọn ĐẤU THƯỜNG..."))
+                    adb_tap(device_id, 85, 36)
+                    time.sleep(1.5)
+                    continue
+                # Kiem tra token truoc khi bam BAT DAU: vao sanh Dau Thuong phai co token con han de accept API
+                client.refresh_from_disk()
+                if client.is_expired(buffer_sec=20):
+                    # Cho them 4s phong mitmdump vua ghi file
+                    time.sleep(4.0)
+                    client.refresh_from_disk()
+                if client.is_expired(buffer_sec=20):
+                    log_fn(
+                        fmt_log(
+                            device_id,
+                            f"[{match_label}] Token đã hết hạn sau khi vào Đấu Thường -> reset game (giữ Proxy) để lấy token mới!",
+                        )
+                    )
+                    restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                    ui_start = time.time()
+                    continue
+                adb_tap(device_id, *pos_bd)
+                started_queue = True
+                time.sleep(2.5)
+                sc2 = adb_screencap(device_id)
+                if not find_ready_or_start_button(sc2):
+                    break
+                continue
+
+            # No recognized button yet -> bring TFT to foreground if another app took focus
+            unknown_hits += 1
+            if unknown_hits % 3 == 0:
+                ensure_tft_foreground(device_id)
+            time.sleep(2.0)
+
+        if not started_queue and client.is_in_active_game() is not True:
+            log_fn(fmt_log(device_id, f"[{match_label}] Không thấy nút Sẵn sàng / Bắt đầu (lần {attempt}/5)..."))
+            if attempt in (3, 5):
+                restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
+            continue
+
+        log_fn(fmt_log(device_id, f"[{match_label}] Đã vào hàng chờ, đang đợi trận..."))
+        wait_start = time.time()
+        accepted_logged = False
+        accepted_at = 0.0
+        while time.time() - wait_start < 180:
+            if stop_flag and stop_flag():
+                return False
+            client.refresh_from_disk()
+            if not accepted_logged and client.is_expired(buffer_sec=10) and (time.time() - wait_start > 15):
+                log_fn(fmt_log(device_id, f"[{match_label}] Token hết hạn giữa hàng chờ (không accept API được) -> reset game lấy lại token!"))
+                break
+            sc = adb_screencap(device_id)
+
+            if dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag):
+                time.sleep(1.8)
+                continue
+
+            pos_acc = find_template(sc, "accept.png")
+            if pos_acc:
+                adb_tap(device_id, *pos_acc)
+                if not accepted_logged:
+                    accepted_logged = True
+                    accepted_at = time.time()
+                    log_fn(fmt_log(device_id, f"[{match_label}] Đã bấm Chấp nhận trận!"))
+            elif client.accept_match() and not accepted_logged:
+                accepted_logged = True
+                accepted_at = time.time()
+                log_fn(fmt_log(device_id, f"[{match_label}] Đã chấp nhận trận (API)!"))
+
+            if client.is_in_active_game() is True:
+                return True
+            if not is_at_lobby(sc) and read_round_stage(sc) is not None:
+                return True
+
+            # Neu da accept qua 75s ma van khong vao tran -> game bi treo/desync -> reset luon
+            if accepted_logged and (time.time() - accepted_at > 75):
+                log_fn(fmt_log(device_id, f"[{match_label}] Chấp nhận trận quá 75s chưa vào -> tắt game mở lại!"))
+                break
+
+            # If still sitting on BẮT ĐẦU/SẴN SÀNG after 10s, tap it again
+            if not accepted_logged and (time.time() - wait_start) > 10:
+                pos_bd = find_ready_or_start_button(sc)
+                if pos_bd:
+                    adb_tap(device_id, *pos_bd)
+                    time.sleep(2)
+            time.sleep(2)
+
+        log_fn(fmt_log(device_id, f"[{match_label}] Hết thời gian chờ / kẹt tìm trận -> tắt game mở lại!"))
+        restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
+    return False
+
+
+def run_single_match_spin_out(
+    client: TFTApiClient,
+    device_id: str = "emulator-5554",
+    queue_id: int = 1090,
+    banner_keyword: str = "chibi",
+    explicit_banner: tuple[str, str, str] | None = None,
+    stop_flag=None,
+    log_fn=print,
+):
+    """Chuc nang 1: Cay 1 tran hop le -> Quay Kho bau -> Out (unregister)."""
+    log_fn(fmt_log(device_id, "CHẾ ĐỘ 1: Cày 1 trận -> Quay Kho báu -> Out"))
+    for attempt in range(1, 4):
+        if stop_flag and stop_flag():
+            return
+        if not queue_and_enter_match(device_id, client, "1/1", queue_id=queue_id, stop_flag=stop_flag, log_fn=log_fn):
+            return
+        ok = play_match_until_gg(device_id, client, stop_flag=stop_flag, log_fn=log_fn)
+        if stop_flag and stop_flag():
+            return
+        if ok:
+            break
+        log_fn(fmt_log(device_id, f"Trận chưa đạt điều kiện (lần {attempt}/3) -> tìm lại trận mới..."))
+    else:
+        log_fn(fmt_log(device_id, "Không hoàn thành được trận hợp lệ sau 3 lần -> dừng chế độ 1."))
+        return
+    log_fn(fmt_log(device_id, "Xong trận -> Kiểm tra & Quay Kho báu..."))
+    if client.ensure_fresh_token(device_id=device_id, stop_flag=stop_flag, log_fn=log_fn):
+        run_spin_flow(client, banner_keyword=banner_keyword, explicit_banner=explicit_banner, log_fn=log_fn)
+        client.unregister_party()
+        log_fn(fmt_log(device_id, "Đã rời party & hoàn tất 1 acc."))
+
+
+def read_play20_progress_auto(
+    client: TFTApiClient,
+    device_id: str | None = None,
+    trigger_ui_if_missing: bool = False,
+    log_fn=print,
+) -> tuple[int, int] | None:
+    """Return (current, goal) for Appreciation 20-match mission via Riot PP API.
+    If pp_bearer is not yet captured and emulator is on main lobby, optionally tap
+    'Nhiệm Vụ Tri Ân' -> 'TRỞ VỀ' once so mitmdump sniffs pp_bearer.
+    """
+    prog = client.get_appreciation_progress()
+    if prog and "play20" in prog:
+        cur, goal, _ = prog["play20"]
+        return cur, goal
+
+    if trigger_ui_if_missing and device_id:
+        sc = adb_screencap(device_id)
+        if find_template(sc, "nut_choi.png"):
+            adb_tap(device_id, *POS_NHIEM_VU_TRI_AN)
+            time.sleep(3.0)
+            adb_tap(device_id, *POS_TRO_VE)
+            time.sleep(1.5)
+            prog = client.get_appreciation_progress()
+            if prog and "play20" in prog:
+                cur, goal, _ = prog["play20"]
+                return cur, goal
+    return None
+
+
+def refresh_account_session_and_progress(
+    device_id: str,
+    session_path: str,
+    stop_flag=None,
+    log_fn=print,
+) -> tuple[TFTApiClient, tuple[int, int] | None]:
+    """Clear stale per-device session after an account switch, trigger fresh lol + pp tokens
+    from lobby, and read the new account's Appreciation 20-match progress.
+    """
+    try:
+        if os.path.exists(session_path):
+            os.remove(session_path)
+    except Exception:
+        pass
+
+    log_fn(fmt_log(device_id, "Đang quét token acc mới & kiểm tra Nhiệm Vụ Tri Ân..."))
+    start_t = time.time()
+    step = 0
+    session_data = None
+    while time.time() - start_t < 60:
+        if stop_flag and stop_flag():
+            raise RuntimeError("Đã dừng khi quét acc mới.")
+
+        sc = adb_screencap(device_id)
+        popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
+        if popup:
+            if popup == "nut_ket_noi_lai.png":
+                start_t = time.time()
+            time.sleep(1.5)
+            continue
+
+        if os.path.exists(session_path):
+            try:
+                with open(session_path, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if d.get("bearer"):
+                    session_data = d
+                    if d.get("pp_bearer"):
+                        break
+            except Exception:
+                pass
+
+        if find_template(sc, "nut_choi.png"):
+            if step % 2 == 0:
+                adb_tap(device_id, *POS_NHIEM_VU_TRI_AN)
+                time.sleep(2.8)
+                adb_tap(device_id, *POS_TRO_VE)
+                time.sleep(1.2)
+            else:
+                adb_tap(device_id, *POS_CUA_HANG)
+                time.sleep(2.5)
+                adb_tap(device_id, *POS_TRO_VE)
+                time.sleep(1.2)
+        else:
+            clear_post_match_and_refresh_ui(device_id, log_fn=log_fn)
+            time.sleep(2.0)
+        step += 1
+
+    if not session_data:
+        session_data = wait_for_session_file(session_path, device_id=device_id, stop_flag=stop_flag, log_fn=log_fn)
+
+    client = TFTApiClient(session_data, session_file=session_path)
+    p20 = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
+    return client, p20
+
+
+def run_farm_loop(
+    client: TFTApiClient,
+    device_id: str = "emulator-5554",
+    max_matches: int = 20,
+    queue_id: int = 1090,
+    stop_flag=None,
+    log_fn=print,
+):
+    """Chuc nang 2: Tu doc tien do Nhiem Vu Tri An (VD 2/20) va cay du so tran con thieu."""
+    completed = 0
+    api_synced = False
+    p20 = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
+    if p20 is not None:
+        cur, goal = p20
+        completed = cur
+        api_synced = True
+        remaining = max(0, max_matches - completed)
+        log_fn(
+            fmt_log(
+                device_id,
+                f"CHẾ ĐỘ 2: Đọc từ game hiện có {cur}/{goal} trận Tri Ân -> tự chạy tiếp {remaining} trận (mục tiêu {max_matches}).",
+            )
+        )
+        if completed >= max_matches:
+            log_fn(fmt_log(device_id, f"Tài khoản đã đủ {completed}/{max_matches} trận -> dừng luôn!"))
+            return
+    else:
+        log_fn(fmt_log(device_id, f"CHẾ ĐỘ 2: Cày {max_matches} trận hợp lệ -> Dừng"))
+
+    while completed < max_matches:
+        if stop_flag and stop_flag():
+            log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
+            return
+        label = f"{completed + 1}/{max_matches}"
+        if not queue_and_enter_match(device_id, client, label, queue_id=queue_id, stop_flag=stop_flag, log_fn=log_fn):
+            if stop_flag and stop_flag():
+                log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
+                return
+            log_fn(fmt_log(device_id, f"Không vào được trận {label}, dừng cày."))
+            return
+
+        before_api = read_play20_progress_auto(client, device_id=None, trigger_ui_if_missing=False, log_fn=log_fn)
+        ok = play_match_until_gg(device_id, client, stop_flag=stop_flag, log_fn=log_fn)
+        if stop_flag and stop_flag():
+            log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
+            return
+
+        # Kiem tra tien do thuc te tu server Riot sau tran (cho toi da ~16s neu server cham cap nhat)
+        time.sleep(4)
+        after_api = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=not api_synced, log_fn=log_fn)
+        prev_cur = before_api[0] if before_api is not None else completed
+        if ok and after_api is not None and after_api[0] <= prev_cur:
+            for _ in range(2):
+                if stop_flag and stop_flag():
+                    log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
+                    return
+                time.sleep(6)
+                retry_api = read_play20_progress_auto(client, device_id=None, trigger_ui_if_missing=False, log_fn=log_fn)
+                if retry_api is not None:
+                    after_api = retry_api
+                    if after_api[0] > prev_cur:
+                        break
+        if after_api is not None:
+            api_synced = True
+            cur, goal = after_api
+            completed = cur
+            if cur > prev_cur:
+                log_fn(fmt_log(device_id, f"Game đã cộng trận hợp lệ -> tiến độ Tri Ân: {cur}/{goal} (mục tiêu {max_matches})!"))
+            else:
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"Game CHƯA cộng tiến độ ({cur}/{goal}, có thể AFK/quá 15p) -> KHÔNG tính, tự tìm trận bù!",
+                    )
+                )
+        else:
+            if ok:
+                completed += 1
+                log_fn(fmt_log(device_id, f"Hoàn tất trận hợp lệ {completed}/{max_matches}!"))
+            else:
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"Trận chưa đạt điều kiện (quá 15p hoặc chưa mua tướng/XP & đầu hàng) -> KHÔNG tính, giữ {completed}/{max_matches} và tìm trận mới!",
+                    )
+                )
+        time.sleep(3)
+
+    log_fn(fmt_log(device_id, f"Đã cày đủ {completed}/{max_matches} trận và dừng lại."))
+
+
+def load_session_file(path: str = SESSION_FILE) -> dict:
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Chưa có {path}. Hãy bật mitmdump và thao tác 1 nút ở sảnh LDPlayer.")
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="TFT Hybrid API Tool")
+    parser.add_argument("--mode", choices=["check", "spin", "one", "farm"], default="check")
+    parser.add_argument("--device", type=str, default="emulator-5554")
+    parser.add_argument("--matches", type=int, default=20)
+    parser.add_argument("--banner", type=str, default="chibi")
+    args = parser.parse_args()
+
+    session_data = load_session_file()
+    client = TFTApiClient(session_data)
+
+    if client.is_expired(buffer_sec=0):
+        print(fmt_log("TOKEN", f"Token đã hết hạn lúc {datetime.fromtimestamp(client.exp)}"))
+        return
+
+    if args.mode == "check":
+        tokens = client.get_treasure_tokens()
+        _, entry_id, banner_name = client.find_treasure_banner(args.banner)
+        in_game = client.is_in_active_game()
+        print(fmt_log("CHECK", f"puuid={client.puuid} | Token={tokens} | InGame={in_game} | Banner={banner_name}"))
+    elif args.mode == "spin":
+        run_spin_flow(client, banner_keyword=args.banner)
+    elif args.mode == "one":
+        run_single_match_spin_out(client, device_id=args.device, banner_keyword=args.banner)
+    elif args.mode == "farm":
+        run_farm_loop(client, device_id=args.device, max_matches=args.matches)
+
+
+if __name__ == "__main__":
+    main()
