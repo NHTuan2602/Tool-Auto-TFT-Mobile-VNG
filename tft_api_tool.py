@@ -755,6 +755,7 @@ class TFTApiClient:
         self.account_id = session_data.get("account_id", 0)
         self.region = session_data.get("region", "VN2")
         self.exp = int(session_data.get("exp", 0) or 0)
+        self.updated_at = int(session_data.get("updated_at", 0) or 0)
         self.host = session_data.get("host", "https://vn2-red.lol.sgp.pvp.net")
         self.user_agent = session_data.get(
             "user_agent",
@@ -787,23 +788,43 @@ class TFTApiClient:
 
     def refresh_from_disk(self) -> bool:
         candidates = [
-            os.path.join(CURRENT_DIR, "sessions", f"{self.puuid}.json"),
             self.session_file,
+            os.path.join(CURRENT_DIR, "sessions", f"{self.puuid}.json") if self.puuid else "",
         ]
         for path in candidates:
-            if not os.path.exists(path):
+            if not path or not os.path.exists(path):
                 continue
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                if not self.puuid and data.get("puuid") and data.get("bearer"):
-                    self.puuid = data["puuid"]
-                if self.puuid and data.get("puuid") == self.puuid:
+                new_puuid = data.get("puuid", "")
+                new_exp = int(data.get("exp", 0) or 0)
+                new_upd = int(data.get("updated_at", 0) or 0)
+                # Tu dong chuyen sang acc moi neu session_file ghi puuid khac moi hon
+                if path == self.session_file and new_puuid and new_puuid != self.puuid:
+                    if not self.puuid or new_upd > self.updated_at or new_exp > self.exp:
+                        self.puuid = new_puuid
+                        self.bearer = data.get("bearer", "")
+                        self.account_id = data.get("account_id", 0)
+                        self.region = data.get("region", self.region)
+                        self.exp = new_exp
+                        self.updated_at = new_upd
+                        self.host = data.get("host", self.host)
+                        self.user_info_token = data.get("user_info_token", "")
+                        self.leagues_token = data.get("leagues_token", "")
+                        self.pp_bearer = data.get("pp_bearer", "")
+                        self.pp_exp = int(data.get("pp_exp", 0) or 0)
+                        self.pp_host = data.get("pp_host", self.pp_host)
+                        if data.get("product_registrations"):
+                            self.product_registrations = data["product_registrations"]
+                        return True
+                if self.puuid and new_puuid == self.puuid:
                     updated = False
-                    if int(data.get("exp", 0)) > self.exp:
+                    if new_exp > self.exp and data.get("bearer"):
                         self.bearer = data["bearer"]
-                        self.account_id = data["account_id"]
-                        self.exp = int(data["exp"])
+                        self.account_id = data.get("account_id", self.account_id)
+                        self.exp = new_exp
+                        self.updated_at = max(self.updated_at, new_upd)
                         self.host = data.get("host", self.host)
                         updated = True
                     if data.get("user_info_token") and not self.user_info_token:
@@ -1718,13 +1739,25 @@ def run_farm_loop(
             if stop_flag and stop_flag():
                 log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
                 return
+            prev_loop_puuid = client.puuid
+            if client.refresh_from_disk() and client.puuid and client.puuid != prev_loop_puuid:
+                p_sw = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
+                if p_sw is not None:
+                    completed = p_sw[0]
+                    log_fn(fmt_log(device_id, f"Phát hiện đổi sang acc mới ({client.puuid[:8]}...) -> Tri Ân {p_sw[0]}/{p_sw[1]}!"))
+                    if completed >= max_matches:
+                        break
             label = f"{completed + 1}/{max_matches}"
             if not queue_and_enter_match(device_id, client, label, queue_id=queue_id, stop_flag=stop_flag, log_fn=log_fn):
                 if stop_flag and stop_flag():
                     log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
                     return
-                log_fn(fmt_log(device_id, f"Không vào được trận {label}, dừng cày."))
-                return
+                log_fn(fmt_log(device_id, f"Chưa vào được trận {label} -> đợi 20s rồi tự thử lại (không dừng tool)."))
+                for _ in range(10):
+                    if stop_flag and stop_flag():
+                        return
+                    time.sleep(2)
+                continue
 
             before_api = read_play20_progress_auto(client, device_id=None, trigger_ui_if_missing=False, log_fn=log_fn)
             ok = play_match_until_gg(device_id, client, stop_flag=stop_flag, log_fn=log_fn)

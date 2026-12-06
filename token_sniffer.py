@@ -79,7 +79,8 @@ class TokenSniffer:
             prev["pp_host"] = f"https://{host}"
             prev["pp_updated_at"] = int(time.time())
             write_json_atomic(sub_path, prev)
-            if prev.get("bearer"):
+            cur_def = read_json_safe(DEFAULT_SESSION_FILE)
+            if prev.get("bearer") or cur_def.get("puuid") in ("", None, sub):
                 write_json_atomic(DEFAULT_SESSION_FILE, prev)
             print(f"[token_sniffer] saved pp_bearer puuid={sub} exp_in={exp - int(time.time())}s")
             return
