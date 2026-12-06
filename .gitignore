@@ -5,6 +5,7 @@ build/
 dist/
 *.exe
 *.spec
+*.zip
 
 # Runtime sessions, certs, logs & user files
 sessions/
