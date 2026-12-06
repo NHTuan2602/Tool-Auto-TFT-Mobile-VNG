@@ -110,14 +110,13 @@ POPUP_TEMPLATES = (
     ("nut_ok_opengl.png", 0.80),
     ("nut_ket_noi_lai.png", 0.80),
     ("tich.png", 0.78),
-    ("nut_da_hieu.png", 0.78),
-    ("nut_da_hieu_2.png", 0.78),
     ("nut_tiep_tuc.png", 0.80),
     ("popup_nhan_qua.png", 0.80),
     ("nut_bo_qua.png", 0.80),
 )
 
 READY_START_TEMPLATES = ("nut_bat_dau.png", "nut_san_sang.png")
+ACCEPT_TEMPLATES = ("chapnhan.png", "accept.png")
 
 
 def get_adb_exec() -> str:
@@ -433,7 +432,7 @@ def find_da_hieu_ocr(screen) -> tuple[int, int] | None:
 
 
 def dismiss_known_popup(device_id: str, screen, log_fn=print, stop_flag=None) -> str | None:
-    """Tu dong bam cac popup he thong / cap nhat (tich.png) / nut DA HIEU truoc khi thao tac sanh."""
+    """Tu dong bam cac popup he thong / cap nhat (tich.png) truoc khi thao tac sanh (da bo nut DA HIEU)."""
     if screen is None:
         return None
     for tpl, thr in POPUP_TEMPLATES:
@@ -455,15 +454,7 @@ def dismiss_known_popup(device_id: str, screen, log_fn=print, stop_flag=None) ->
                 log_fn(fmt_log(device_id, "Phát hiện bảng Không phản hồi (ANR) -> bấm Đợi..."))
             elif tpl == "tich.png":
                 log_fn(fmt_log(device_id, "Phát hiện cập nhật -> bấm nút tích (tich.png)..."))
-            elif tpl in ("nut_da_hieu.png", "nut_da_hieu_2.png"):
-                log_fn(fmt_log(device_id, f"Phát hiện popup ĐÃ HIỂU ({tpl}) -> bấm tiếp tục..."))
             return tpl
-
-    pos_ocr = find_da_hieu_ocr(screen)
-    if pos_ocr:
-        adb_tap(device_id, *pos_ocr)
-        log_fn(fmt_log(device_id, f"Phát hiện nút ĐÃ HIỂU (OCR {pos_ocr}) -> bấm tiếp tục..."))
-        return "ocr_da_hieu"
 
     return None
 
@@ -672,7 +663,14 @@ def clear_post_match_and_refresh_ui(device_id: str, log_fn=print, stop_flag=None
     return None
 
 
-def wait_for_session_file(path: str = SESSION_FILE, device_id: str | None = None, stop_flag=None, log_fn=print) -> dict:
+def wait_for_session_file(
+    path: str = SESSION_FILE,
+    device_id: str | None = None,
+    stop_flag=None,
+    log_fn=print,
+    timeout: int = 90,
+    raise_on_timeout: bool = True,
+) -> dict | None:
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -684,7 +682,7 @@ def wait_for_session_file(path: str = SESSION_FILE, device_id: str | None = None
     tag = device_id or "TOKEN"
     log_fn(fmt_log(tag, "Chưa có session -> tự thao tác sảnh để lấy token..."))
     start_t = time.time()
-    while time.time() - start_t < 90:
+    while time.time() - start_t < timeout:
         if stop_flag and stop_flag():
             raise RuntimeError("Đã dừng khi chờ lấy session.")
         if os.path.exists(path):
@@ -701,7 +699,9 @@ def wait_for_session_file(path: str = SESSION_FILE, device_id: str | None = None
                 start_t = time.time()
                 continue
         time.sleep(2.5)
-    raise FileNotFoundError(f"Chưa có {path}. Hãy kiểm tra proxy/mitmdump.")
+    if raise_on_timeout:
+        raise FileNotFoundError(f"Chưa có {path}. Hãy kiểm tra proxy/mitmdump.")
+    return None
 
 
 def read_round_stage(screen) -> tuple[int, int] | None:
@@ -747,13 +747,14 @@ def decode_jwt_payload(token: str) -> dict:
 
 
 class TFTApiClient:
-    def __init__(self, session_data: dict, session_file: str = SESSION_FILE):
+    def __init__(self, session_data: dict | None = None, session_file: str = SESSION_FILE):
+        session_data = session_data or {}
         self.session_file = session_file
-        self.bearer = session_data["bearer"]
-        self.puuid = session_data["puuid"]
-        self.account_id = session_data["account_id"]
+        self.bearer = session_data.get("bearer", "")
+        self.puuid = session_data.get("puuid", "")
+        self.account_id = session_data.get("account_id", 0)
         self.region = session_data.get("region", "VN2")
-        self.exp = int(session_data.get("exp", 0))
+        self.exp = int(session_data.get("exp", 0) or 0)
         self.host = session_data.get("host", "https://vn2-red.lol.sgp.pvp.net")
         self.user_agent = session_data.get(
             "user_agent",
@@ -795,7 +796,9 @@ class TFTApiClient:
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                if data.get("puuid") == self.puuid:
+                if not self.puuid and data.get("puuid") and data.get("bearer"):
+                    self.puuid = data["puuid"]
+                if self.puuid and data.get("puuid") == self.puuid:
                     updated = False
                     if int(data.get("exp", 0)) > self.exp:
                         self.bearer = data["bearer"]
@@ -1466,22 +1469,6 @@ def queue_and_enter_match(
                     adb_tap(device_id, 85, 36)
                     time.sleep(1.5)
                     continue
-                # Kiem tra token truoc khi bam BAT DAU: vao sanh Dau Thuong phai co token con han de accept API
-                client.refresh_from_disk()
-                if client.is_expired(buffer_sec=20):
-                    # Cho them 4s phong mitmdump vua ghi file
-                    time.sleep(4.0)
-                    client.refresh_from_disk()
-                if client.is_expired(buffer_sec=20):
-                    log_fn(
-                        fmt_log(
-                            device_id,
-                            f"[{match_label}] Token đã hết hạn sau khi vào Đấu Thường -> reset game (giữ Proxy) để lấy token mới!",
-                        )
-                    )
-                    restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
-                    ui_start = time.time()
-                    continue
                 adb_tap(device_id, *pos_bd)
                 started_queue = True
                 time.sleep(2.5)
@@ -1510,23 +1497,24 @@ def queue_and_enter_match(
             if stop_flag and stop_flag():
                 return False
             client.refresh_from_disk()
-            if not accepted_logged and client.is_expired(buffer_sec=10) and (time.time() - wait_start > 15):
-                log_fn(fmt_log(device_id, f"[{match_label}] Token hết hạn giữa hàng chờ (không accept API được) -> reset game lấy lại token!"))
-                break
             sc = adb_screencap(device_id)
 
             if dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag):
                 time.sleep(1.8)
                 continue
 
-            pos_acc = find_template(sc, "accept.png")
+            pos_acc = None
+            for acc_tpl in ACCEPT_TEMPLATES:
+                pos_acc = find_template(sc, acc_tpl, threshold=0.78)
+                if pos_acc:
+                    break
             if pos_acc:
                 adb_tap(device_id, *pos_acc)
                 if not accepted_logged:
                     accepted_logged = True
                     accepted_at = time.time()
-                    log_fn(fmt_log(device_id, f"[{match_label}] Đã bấm Chấp nhận trận!"))
-            elif client.accept_match() and not accepted_logged:
+                    log_fn(fmt_log(device_id, f"[{match_label}] Đã bấm CHẤP NHẬN trận!"))
+            elif client.bearer and not client.is_expired(buffer_sec=5) and client.accept_match() and not accepted_logged:
                 accepted_logged = True
                 accepted_at = time.time()
                 log_fn(fmt_log(device_id, f"[{match_label}] Đã chấp nhận trận (API)!"))
@@ -1674,7 +1662,14 @@ def refresh_account_session_and_progress(
         step += 1
 
     if not session_data:
-        session_data = wait_for_session_file(session_path, device_id=device_id, stop_flag=stop_flag, log_fn=log_fn)
+        session_data = wait_for_session_file(
+            session_path,
+            device_id=device_id,
+            stop_flag=stop_flag,
+            log_fn=log_fn,
+            timeout=30,
+            raise_on_timeout=False,
+        ) or {}
 
     client = TFTApiClient(session_data, session_file=session_path)
     p20 = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
@@ -1728,9 +1723,10 @@ def run_farm_loop(
             log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
             return
 
-        # Kiem tra tien do thuc te tu server Riot sau tran (cho toi da ~16s neu server cham cap nhat)
+        # Kiem tra tien do thuc te tu server Riot sau tran (quet lai token neu chua co)
         time.sleep(4)
-        after_api = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=not api_synced, log_fn=log_fn)
+        client.refresh_from_disk()
+        after_api = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
         prev_cur = before_api[0] if before_api is not None else completed
         if ok and after_api is not None and after_api[0] <= prev_cur:
             for _ in range(2):

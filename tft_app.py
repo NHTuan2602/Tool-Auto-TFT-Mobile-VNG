@@ -427,16 +427,27 @@ class TFTHybridApp:
 
     def _run_worker(self, device_id: str, session_path: str):
         try:
+            mode = self.mode_var.get()
+            need_api_now = mode in (MODE_CHECK, MODE_SPIN)
             session_data = core.wait_for_session_file(
                 session_path,
                 device_id=device_id,
                 stop_flag=lambda: self.stop_requested,
                 log_fn=self.log,
+                timeout=60 if need_api_now else 30,
+                raise_on_timeout=need_api_now,
             )
+            if not session_data:
+                self.log(
+                    core.fmt_log(
+                        device_id,
+                        "Chưa bắt được token API -> vẫn vào 1 trận bình thường (bấm CHẤP NHẬN!), hết trận sẽ quét lại token!",
+                    )
+                )
+                session_data = {}
             client = core.TFTApiClient(session_data, session_file=session_path)
             sel_banner = self.banner_combo_var.get()
             explicit_banner = self.banner_map.get(sel_banner)
-            mode = self.mode_var.get()
 
             if mode in (MODE_CHECK, MODE_SPIN):
                 if not client.ensure_fresh_token(device_id=device_id, stop_flag=lambda: self.stop_requested, log_fn=self.log):
