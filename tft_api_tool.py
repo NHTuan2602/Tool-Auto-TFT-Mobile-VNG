@@ -1493,19 +1493,17 @@ def queue_and_enter_match(
         wait_start = time.time()
         accepted_logged = False
         accepted_at = 0.0
+        q_tick = 0
         while time.time() - wait_start < 180:
             if stop_flag and stop_flag():
                 return False
-            client.refresh_from_disk()
+            q_tick += 1
             sc = adb_screencap(device_id)
 
-            if dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag):
-                time.sleep(1.8)
-                continue
-
+            # Uu tien bam CHẤP NHẬN! / accept.png ngay lap tuc truoc moi thao tac khac
             pos_acc = None
             for acc_tpl in ACCEPT_TEMPLATES:
-                pos_acc = find_template(sc, acc_tpl, threshold=0.78)
+                pos_acc = find_template(sc, acc_tpl, threshold=0.72)
                 if pos_acc:
                     break
             if pos_acc:
@@ -1514,13 +1512,23 @@ def queue_and_enter_match(
                     accepted_logged = True
                     accepted_at = time.time()
                     log_fn(fmt_log(device_id, f"[{match_label}] Đã bấm CHẤP NHẬN trận!"))
-            elif client.bearer and not client.is_expired(buffer_sec=5) and client.accept_match() and not accepted_logged:
-                accepted_logged = True
-                accepted_at = time.time()
-                log_fn(fmt_log(device_id, f"[{match_label}] Đã chấp nhận trận (API)!"))
+                time.sleep(0.8)
+                continue
 
-            if client.is_in_active_game() is True:
-                return True
+            if dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag):
+                time.sleep(1.2)
+                continue
+
+            # API accept & active-game check chay moi 2-3 nhip de tranh block screencap nut chap nhan
+            if q_tick % 2 == 0:
+                client.refresh_from_disk()
+                if not accepted_logged and client.bearer and not client.is_expired(buffer_sec=5) and client.accept_match():
+                    accepted_logged = True
+                    accepted_at = time.time()
+                    log_fn(fmt_log(device_id, f"[{match_label}] Đã chấp nhận trận (API)!"))
+                if client.is_in_active_game() is True:
+                    return True
+
             if not is_at_lobby(sc) and read_round_stage(sc) is not None:
                 return True
 
@@ -1530,12 +1538,12 @@ def queue_and_enter_match(
                 break
 
             # If still sitting on BẮT ĐẦU/SẴN SÀNG after 10s, tap it again
-            if not accepted_logged and (time.time() - wait_start) > 10:
+            if not accepted_logged and (time.time() - wait_start) > 10 and q_tick % 4 == 0:
                 pos_bd = find_ready_or_start_button(sc)
                 if pos_bd:
                     adb_tap(device_id, *pos_bd)
-                    time.sleep(2)
-            time.sleep(2)
+                    time.sleep(1.2)
+            time.sleep(0.6 if not accepted_logged else 1.5)
 
         log_fn(fmt_log(device_id, f"[{match_label}] Hết thời gian chờ / kẹt tìm trận -> tắt game mở lại!"))
         restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
@@ -1684,7 +1692,10 @@ def run_farm_loop(
     stop_flag=None,
     log_fn=print,
 ):
-    """Chuc nang 2: Tu doc tien do Nhiem Vu Tri An (VD 2/20) va cay du so tran con thieu."""
+    """Chuc nang 2: Tu doc tien do Nhiem Vu Tri An (VD 2/20) va cay du so tran con thieu.
+    Khi da du 20/20, moi 10 phut quet lai API xem co acc/tien do moi khong; neu khong thi
+    chay thu 1 tran kiem tra xem co thay doi khong.
+    """
     completed = 0
     api_synced = False
     p20 = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
@@ -1699,73 +1710,117 @@ def run_farm_loop(
                 f"CHẾ ĐỘ 2: Đọc từ game hiện có {cur}/{goal} trận Tri Ân -> tự chạy tiếp {remaining} trận (mục tiêu {max_matches}).",
             )
         )
-        if completed >= max_matches:
-            log_fn(fmt_log(device_id, f"Tài khoản đã đủ {completed}/{max_matches} trận -> dừng luôn!"))
-            return
     else:
         log_fn(fmt_log(device_id, f"CHẾ ĐỘ 2: Cày {max_matches} trận hợp lệ -> Dừng"))
 
-    while completed < max_matches:
-        if stop_flag and stop_flag():
-            log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
-            return
-        label = f"{completed + 1}/{max_matches}"
-        if not queue_and_enter_match(device_id, client, label, queue_id=queue_id, stop_flag=stop_flag, log_fn=log_fn):
+    while True:
+        while completed < max_matches:
             if stop_flag and stop_flag():
                 log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
                 return
-            log_fn(fmt_log(device_id, f"Không vào được trận {label}, dừng cày."))
-            return
-
-        before_api = read_play20_progress_auto(client, device_id=None, trigger_ui_if_missing=False, log_fn=log_fn)
-        ok = play_match_until_gg(device_id, client, stop_flag=stop_flag, log_fn=log_fn)
-        if stop_flag and stop_flag():
-            log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
-            return
-
-        # Kiem tra tien do thuc te tu server Riot sau tran (quet lai token neu chua co)
-        time.sleep(4)
-        client.refresh_from_disk()
-        after_api = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
-        prev_cur = before_api[0] if before_api is not None else completed
-        if ok and after_api is not None and after_api[0] <= prev_cur:
-            for _ in range(2):
+            label = f"{completed + 1}/{max_matches}"
+            if not queue_and_enter_match(device_id, client, label, queue_id=queue_id, stop_flag=stop_flag, log_fn=log_fn):
                 if stop_flag and stop_flag():
                     log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
                     return
-                time.sleep(6)
-                retry_api = read_play20_progress_auto(client, device_id=None, trigger_ui_if_missing=False, log_fn=log_fn)
-                if retry_api is not None:
-                    after_api = retry_api
-                    if after_api[0] > prev_cur:
-                        break
-        if after_api is not None:
-            api_synced = True
-            cur, goal = after_api
-            completed = cur
-            if cur > prev_cur:
-                log_fn(fmt_log(device_id, f"Game đã cộng trận hợp lệ -> tiến độ Tri Ân: {cur}/{goal} (mục tiêu {max_matches})!"))
-            else:
-                log_fn(
-                    fmt_log(
-                        device_id,
-                        f"Game CHƯA cộng tiến độ ({cur}/{goal}, có thể AFK/quá 15p) -> KHÔNG tính, tự tìm trận bù!",
-                    )
-                )
-        else:
-            if ok:
-                completed += 1
-                log_fn(fmt_log(device_id, f"Hoàn tất trận hợp lệ {completed}/{max_matches}!"))
-            else:
-                log_fn(
-                    fmt_log(
-                        device_id,
-                        f"Trận chưa đạt điều kiện (quá 15p hoặc chưa mua tướng/XP & đầu hàng) -> KHÔNG tính, giữ {completed}/{max_matches} và tìm trận mới!",
-                    )
-                )
-        time.sleep(3)
+                log_fn(fmt_log(device_id, f"Không vào được trận {label}, dừng cày."))
+                return
 
-    log_fn(fmt_log(device_id, f"Đã cày đủ {completed}/{max_matches} trận và dừng lại."))
+            before_api = read_play20_progress_auto(client, device_id=None, trigger_ui_if_missing=False, log_fn=log_fn)
+            ok = play_match_until_gg(device_id, client, stop_flag=stop_flag, log_fn=log_fn)
+            if stop_flag and stop_flag():
+                log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
+                return
+
+            # Kiem tra tien do thuc te tu server Riot sau tran (quet lai token neu chua co)
+            time.sleep(4)
+            client.refresh_from_disk()
+            after_api = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
+            prev_cur = before_api[0] if before_api is not None else completed
+            if ok and after_api is not None and after_api[0] <= prev_cur:
+                for _ in range(2):
+                    if stop_flag and stop_flag():
+                        log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
+                        return
+                    time.sleep(6)
+                    retry_api = read_play20_progress_auto(client, device_id=None, trigger_ui_if_missing=False, log_fn=log_fn)
+                    if retry_api is not None:
+                        after_api = retry_api
+                        if after_api[0] > prev_cur:
+                            break
+            if after_api is not None:
+                api_synced = True
+                cur, goal = after_api
+                completed = cur
+                if cur > prev_cur:
+                    log_fn(fmt_log(device_id, f"Game đã cộng trận hợp lệ -> tiến độ Tri Ân: {cur}/{goal} (mục tiêu {max_matches})!"))
+                else:
+                    log_fn(
+                        fmt_log(
+                            device_id,
+                            f"Game CHƯA cộng tiến độ ({cur}/{goal}, có thể AFK/quá 15p) -> KHÔNG tính, tự tìm trận bù!",
+                        )
+                    )
+            else:
+                if ok:
+                    completed += 1
+                    log_fn(fmt_log(device_id, f"Hoàn tất trận hợp lệ {completed}/{max_matches}!"))
+                else:
+                    log_fn(
+                        fmt_log(
+                            device_id,
+                            f"Trận chưa đạt điều kiện (quá 15p hoặc chưa mua tướng/XP & đầu hàng) -> KHÔNG tính, giữ {completed}/{max_matches} và tìm trận mới!",
+                        )
+                    )
+            time.sleep(3)
+
+        # Da du max_matches (20/20): moi 10 phut quet xem co API/acc moi khong; neu khong thi chay thu 1 tran kiem tra
+        log_fn(
+            fmt_log(
+                device_id,
+                f"Đã đủ {completed}/{max_matches} trận! Chờ 10 phút rồi quét lại API (nếu không đổi sẽ chạy thử 1 trận).",
+            )
+        )
+        for _ in range(300):  # 300 * 2s = 600s (10 phut)
+            if stop_flag and stop_flag():
+                log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
+                return
+            time.sleep(2)
+
+        log_fn(fmt_log(device_id, "Đã qua 10 phút -> quét lại API & tiến độ Tri Ân..."))
+        prev_puuid = client.puuid
+        new_client, p20_new = refresh_account_session_and_progress(
+            device_id,
+            client.session_file,
+            stop_flag=stop_flag,
+            log_fn=log_fn,
+        )
+        if stop_flag and stop_flag():
+            return
+        client = new_client
+        if p20_new is not None and (p20_new[0] < max_matches or (prev_puuid and client.puuid and client.puuid != prev_puuid and p20_new[0] < max_matches)):
+            completed = p20_new[0]
+            log_fn(
+                fmt_log(
+                    device_id,
+                    f"Phát hiện API/acc mới ({p20_new[0]}/{p20_new[1]} < {max_matches}) -> tự động chạy tiếp!",
+                )
+            )
+            continue
+
+        log_fn(fmt_log(device_id, "Chưa thấy API/acc mới (< 20) -> chạy thử 1 trận kiểm tra xem có thay đổi không..."))
+        if queue_and_enter_match(device_id, client, "THỬ", queue_id=queue_id, stop_flag=stop_flag, log_fn=log_fn):
+            play_match_until_gg(device_id, client, stop_flag=stop_flag, log_fn=log_fn)
+        if stop_flag and stop_flag():
+            return
+        time.sleep(4)
+        client.refresh_from_disk()
+        p20_after = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
+        if p20_after is not None and p20_after[0] < max_matches:
+            completed = p20_after[0]
+            log_fn(fmt_log(device_id, f"Sau trận thử phát hiện tiến độ {p20_after[0]}/{p20_after[1]} -> tự động chạy tiếp!"))
+        else:
+            log_fn(fmt_log(device_id, "Sau trận thử vẫn chưa thấy thay đổi (< 20) -> tiếp tục đợi 10 phút."))
 
 
 def load_session_file(path: str = SESSION_FILE) -> dict:
