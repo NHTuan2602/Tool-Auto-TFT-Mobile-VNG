@@ -37,6 +37,7 @@ MODE_ONE = "1. Cay 1 tran -> Quay -> Out"
 MODE_FARM = "2. Cay N tran -> Dung"
 MODE_SPIN = "3. Chi Quay Kho Bau (API)"
 MODE_CHECK = "4. Kiem tra Token & Vi (API)"
+MODE_PASS = "5. Cay Pass den LV -> Dung"
 
 
 def get_lan_ip() -> str:
@@ -114,14 +115,17 @@ class TFTHybridApp:
             textvariable=self.mode_var,
             state="readonly",
             width=34,
-            values=[MODE_ONE, MODE_FARM, MODE_SPIN, MODE_CHECK],
+            values=[MODE_ONE, MODE_FARM, MODE_PASS, MODE_SPIN, MODE_CHECK],
         )
         mode_cb.grid(row=2, column=1, columnspan=2, sticky=tk.W, padx=4)
 
         self.auto_mitm_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(cfg, text="Tự bật mitmdump (8080+)", variable=self.auto_mitm_var).grid(
-            row=2, column=3, columnspan=3, sticky=tk.W, padx=4
+            row=2, column=3, sticky=tk.W, padx=4
         )
+        ttk.Label(cfg, text="LV Pass (CĐ 5):").grid(row=2, column=4, sticky=tk.W, padx=8)
+        self.pass_level_var = tk.StringVar(value="43")
+        ttk.Entry(cfg, textvariable=self.pass_level_var, width=8).grid(row=2, column=5, sticky=tk.W, padx=4)
 
         btns = ttk.Frame(frm)
         btns.pack(fill=tk.X, pady=(0, 8))
@@ -460,7 +464,9 @@ class TFTHybridApp:
                 in_game = client.is_in_active_game()
                 p20 = core.read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=self.log)
                 tri_an = f"{p20[0]}/{p20[1]}" if p20 is not None else "N/A"
-                self.log(core.fmt_log(device_id, f"Token={tokens} | TriAn={tri_an} | InGame={in_game} | Banner={bname}"))
+                bp = client.get_battlepass_progress()
+                pass_txt = f"LV{bp['level']} ({bp['points']} XP)" if bp else "N/A"
+                self.log(core.fmt_log(device_id, f"Token={tokens} | TriAn={tri_an} | Pass={pass_txt} | InGame={in_game} | Banner={bname}"))
             elif mode == MODE_SPIN:
                 core.run_spin_flow(client, explicit_banner=explicit_banner, log_fn=self.log)
             elif mode == MODE_ONE:
@@ -468,6 +474,15 @@ class TFTHybridApp:
                     client,
                     device_id=device_id,
                     explicit_banner=explicit_banner,
+                    stop_flag=lambda: self.stop_requested,
+                    log_fn=self.log,
+                )
+            elif mode == MODE_PASS:
+                target_lv = int(self.pass_level_var.get().strip() or "43")
+                core.run_pass_level_loop(
+                    client,
+                    device_id=device_id,
+                    target_level=target_lv,
                     stop_flag=lambda: self.stop_requested,
                     log_fn=self.log,
                 )

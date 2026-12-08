@@ -67,7 +67,8 @@
 | Chức năng | Công dụng |
 | :--- | :--- |
 | **`1. Cay 1 tran -> Quay -> Out`** | Đánh 1 trận hợp lệ -> tự quay hết Kho Báu bằng API -> tự rời party. |
-| **`2. Cay N tran -> Dung`** | Tự đọc tiến độ **Nhiệm Vụ Tri Ân (`X/20`)** từ server Riot -> tự cày đúng số trận còn thiếu (VD đang `2/20` sẽ chạy thêm `18` trận) rồi dừng. |
+| **`2. Cay N tran -> Dung`** | Tự đọc tiến độ **Nhiệm Vụ Tri Ân (`X/20`)** từ server Riot -> tự cày đúng số trận còn thiếu (VD đang `2/20` sẽ chạy thêm `18` trận) rồi theo dõi mỗi 10 phút. |
+| **`5. Cay Pass den LV -> Dung`** | Tự đọc cấp **Battlepass (`kBattlepass`)** qua API Riot -> cày liên tục tới đúng mốc **LV Pass** đã nhập (mặc định `43`, có thể đổi sang `44`/`45`) rồi tự dừng. |
 | **`3. Chi Quay Kho Bau (API)`** | Bấm **`Tải Banner`** để chọn banner muốn quay -> bấm **`Bắt đầu`** để quay x10/x1 siêu tốc không cần mở shop trên giả lập. |
 | **`4. Kiem tra Token & Vi (API)`** | Kiểm tra nhanh số Treasure Tokens hiện có, tiến độ Tri Ân `X/20` và trạng thái trận trên tất cả giả lập. |
 

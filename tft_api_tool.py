@@ -1101,6 +1101,28 @@ class TFTApiClient:
         except Exception:
             return 0
 
+    def get_battlepass_progress(self) -> dict | None:
+        """Read current TFT Battlepass level (1-based, matches in-game display) via Riot API."""
+        self.refresh_from_disk()
+        if not self.bearer or self.is_expired(buffer_sec=5):
+            return None
+        try:
+            url = f"{self.host}/v2/tftpass-player/tftpass?active=true"
+            resp = self.http.get(url, headers=self._headers(), timeout=15)
+            if resp.status_code != 200:
+                return None
+            for ps in resp.json():
+                if ps.get("type") == "kBattlepass":
+                    return {
+                        "name": ps.get("internalName", "Battlepass"),
+                        "level": int(ps.get("currentLevel", 0) or 0),
+                        "points": int(ps.get("totalPointsEarned", 0) or 0),
+                        "max_level": len(ps.get("milestones", [])),
+                    }
+            return None
+        except Exception:
+            return None
+
     def get_appreciation_progress(self) -> dict | None:
         """Read exact Appreciation Missions progress via Riot PP API (WelcomeBack_Play1Game / WelcomeBack_Play20Games)."""
         self.refresh_from_disk()
@@ -1856,6 +1878,116 @@ def run_farm_loop(
             log_fn(fmt_log(device_id, "Sau trận thử vẫn chưa thấy thay đổi (< 20) -> tiếp tục đợi 10 phút."))
 
 
+def read_battlepass_auto(
+    client: TFTApiClient,
+    device_id: str | None = None,
+    trigger_ui_if_missing: bool = False,
+) -> dict | None:
+    """Read current Battlepass level/points via API; if token expired and at lobby, tap Store -> Back once to refresh."""
+    bp = client.get_battlepass_progress()
+    if bp is not None:
+        return bp
+    if trigger_ui_if_missing and device_id:
+        sc = adb_screencap(device_id)
+        if find_template(sc, "nut_choi.png"):
+            adb_tap(device_id, *POS_CUA_HANG)
+            time.sleep(2.5)
+            adb_tap(device_id, *POS_TRO_VE)
+            time.sleep(1.5)
+            return client.get_battlepass_progress()
+    return None
+
+
+def run_pass_level_loop(
+    client: TFTApiClient,
+    device_id: str = "emulator-5554",
+    target_level: int = 43,
+    queue_id: int = 1090,
+    stop_flag=None,
+    log_fn=print,
+):
+    """Chuc nang 5: Cay Pass (kBattlepass) lien tuc cho den khi dat target_level (mac dinh LV 43) thi dung."""
+    bp = read_battlepass_auto(client, device_id=device_id, trigger_ui_if_missing=True)
+    cur_lvl = bp["level"] if bp else 0
+    if bp:
+        log_fn(
+            fmt_log(
+                device_id,
+                f"CHẾ ĐỘ 5: Cày Pass tới LV {target_level} -> Dừng (hiện tại: LV {bp['level']}/{bp['max_level']}, {bp['points']} XP - {bp['name']}).",
+            )
+        )
+        if cur_lvl >= target_level:
+            log_fn(fmt_log(device_id, f"Tài khoản đã đạt Pass LV {cur_lvl} >= {target_level} -> dừng luôn!"))
+            return
+    else:
+        log_fn(fmt_log(device_id, f"CHẾ ĐỘ 5: Cày Pass tới LV {target_level} -> Dừng (chưa đọc được LV, sẽ đánh trận rồi quét lại)."))
+
+    match_no = 0
+    while True:
+        if stop_flag and stop_flag():
+            log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu (Pass LV {cur_lvl}/{target_level})."))
+            return
+
+        bp_now = read_battlepass_auto(client, device_id=None, trigger_ui_if_missing=False)
+        if bp_now:
+            cur_lvl = bp_now["level"]
+            if cur_lvl >= target_level:
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"ĐÃ ĐẠT PASS LV {cur_lvl}/{bp_now['max_level']} ({bp_now['points']} XP) >= LV {target_level} -> DỪNG!",
+                    )
+                )
+                return
+
+        match_no += 1
+        label = f"Pass LV{cur_lvl}->{target_level} (#{match_no})"
+        if not queue_and_enter_match(device_id, client, label, queue_id=queue_id, stop_flag=stop_flag, log_fn=log_fn):
+            if stop_flag and stop_flag():
+                log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu (Pass LV {cur_lvl}/{target_level})."))
+                return
+            log_fn(fmt_log(device_id, f"Chưa vào được trận {label} -> đợi 20s rồi tự thử lại."))
+            for _ in range(10):
+                if stop_flag and stop_flag():
+                    return
+                time.sleep(2)
+            continue
+
+        prev_pts = bp_now["points"] if bp_now else -1
+        play_match_until_gg(device_id, client, stop_flag=stop_flag, log_fn=log_fn)
+        if stop_flag and stop_flag():
+            log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu (Pass LV {cur_lvl}/{target_level})."))
+            return
+
+        time.sleep(4)
+        bp_after = read_battlepass_auto(client, device_id=device_id, trigger_ui_if_missing=True)
+        if bp_after and prev_pts >= 0 and bp_after["points"] <= prev_pts:
+            time.sleep(6)
+            bp_retry = read_battlepass_auto(client, device_id=None, trigger_ui_if_missing=False)
+            if bp_retry:
+                bp_after = bp_retry
+
+        if bp_after:
+            cur_lvl = bp_after["level"]
+            log_fn(
+                fmt_log(
+                    device_id,
+                    f"Tiến độ Pass hiện tại: LV {cur_lvl}/{bp_after['max_level']} ({bp_after['points']} XP) / mục tiêu LV {target_level}.",
+                )
+            )
+            if cur_lvl >= target_level:
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"HOÀN THÀNH: Đã cày đạt Pass LV {cur_lvl}/{bp_after['max_level']} ({bp_after['points']} XP) -> DỪNG!",
+                    )
+                )
+                return
+        else:
+            log_fn(fmt_log(device_id, f"Chưa đọc được LV Pass từ API sau trận #{match_no} -> tiếp tục đánh trận kế tiếp."))
+        time.sleep(3)
+
+
 def load_session_file(path: str = SESSION_FILE) -> dict:
     if not os.path.exists(path):
         raise FileNotFoundError(f"Chưa có {path}. Hãy bật mitmdump và thao tác 1 nút ở sảnh LDPlayer.")
@@ -1865,9 +1997,10 @@ def load_session_file(path: str = SESSION_FILE) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description="TFT Hybrid API Tool")
-    parser.add_argument("--mode", choices=["check", "spin", "one", "farm"], default="check")
+    parser.add_argument("--mode", choices=["check", "spin", "one", "farm", "pass"], default="check")
     parser.add_argument("--device", type=str, default="emulator-5554")
     parser.add_argument("--matches", type=int, default=20)
+    parser.add_argument("--target-level", type=int, default=43)
     parser.add_argument("--banner", type=str, default="chibi")
     args = parser.parse_args()
 
@@ -1882,13 +2015,17 @@ def main():
         tokens = client.get_treasure_tokens()
         _, entry_id, banner_name = client.find_treasure_banner(args.banner)
         in_game = client.is_in_active_game()
-        print(fmt_log("CHECK", f"puuid={client.puuid} | Token={tokens} | InGame={in_game} | Banner={banner_name}"))
+        bp = client.get_battlepass_progress()
+        bp_txt = f"LV{bp['level']} ({bp['points']} XP)" if bp else "N/A"
+        print(fmt_log("CHECK", f"puuid={client.puuid} | Token={tokens} | Pass={bp_txt} | InGame={in_game} | Banner={banner_name}"))
     elif args.mode == "spin":
         run_spin_flow(client, banner_keyword=args.banner)
     elif args.mode == "one":
         run_single_match_spin_out(client, device_id=args.device, banner_keyword=args.banner)
     elif args.mode == "farm":
         run_farm_loop(client, device_id=args.device, max_matches=args.matches)
+    elif args.mode == "pass":
+        run_pass_level_loop(client, device_id=args.device, target_level=args.target_level)
 
 
 if __name__ == "__main__":
