@@ -442,19 +442,27 @@ class TFTHybridApp:
         acc_file = self.accounts_file_var.get().strip() or core.FILE_ACCOUNTS
         self.stop_requested = False
 
-        def _do_login():
-            for dev in devices:
+        for dev in devices:
+            cur_t = self.device_threads.get(dev)
+            if cur_t and cur_t.is_alive():
+                self.log(core.fmt_log(dev, "Đang có luồng chạy trên máy này -> bỏ qua Đăng nhập ngay để tránh gõ chồng 2 acc!"))
+                continue
+
+            def _do_one(d=dev):
                 res = core.auto_fill_login_if_needed(
-                    dev,
+                    d,
                     accounts_file=acc_file,
                     done_file=core.FILE_DONE_20,
                     stop_flag=lambda: self.stop_requested,
                     log_fn=self.log,
                 )
                 if not res:
-                    self.log(core.fmt_log(dev, "Không thấy nút Đăng nhập (hoặc đã vào sảnh / hết acc)."))
+                    self.log(core.fmt_log(d, "Không thấy nút Đăng nhập (hoặc đã vào sảnh / hết acc)."))
 
-        threading.Thread(target=_do_login, daemon=True).start()
+            t = threading.Thread(target=_do_one, daemon=True)
+            self.device_threads[dev] = t
+            self.worker_threads.append(t)
+            t.start()
 
     def on_capture_and_crop(self):
         devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]

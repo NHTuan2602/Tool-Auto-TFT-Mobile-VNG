@@ -121,6 +121,7 @@ POS_SHOP_SLOTS = [(357, 150), (561, 150), (765, 150), (969, 150), (1173, 150)]
 POS_CLOSE_SHOP = (640, 420)
 POS_SETTINGS = (1085, 42)
 POS_LOBBY_SETTINGS = (1170, 42)
+POS_LOGIN_WEBVIEW_CLOSE = (1222, 70)
 POS_SURRENDER = (466, 584)
 POS_CONFIRM_SURRENDER = (732, 420)
 POS_CONFIRM_PENGU_SKIP = (732, 460)
@@ -166,6 +167,17 @@ FILE_LOCK = threading.RLock()
 DEVICE_PROXY_MAP: dict[str, str] = {}
 RECOVERING_DEVICES: set[str] = set()
 CERT_CHECKED_DEVICES: set[str] = set()
+DEVICE_LOGIN_LOCKS: dict[str, threading.Lock] = {}
+DEVICE_LOGIN_LOCKS_GUARD = threading.Lock()
+
+
+def _get_device_login_lock(device_id: str) -> threading.Lock:
+    with DEVICE_LOGIN_LOCKS_GUARD:
+        lk = DEVICE_LOGIN_LOCKS.get(device_id)
+        if lk is None:
+            lk = threading.Lock()
+            DEVICE_LOGIN_LOCKS[device_id] = lk
+        return lk
 
 
 def register_device_proxy(device_id: str, proxy_addr: str):
@@ -361,6 +373,38 @@ def adb_input_text(device_id: str, text: str):
         )
     except Exception:
         pass
+
+
+def adb_clear_input_field(device_id: str, max_chars: int = 32):
+    """Xoa sach text cu trong o input WebView truoc khi nhap tk/mk moi (tranh ghep 2 acc vao nhau)."""
+    try:
+        dels = " ".join(["67"] * max_chars)
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", f"input keyevent 123; input keyevent {dels}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
+def detect_wrong_credentials_banner(screen) -> bool:
+    """Phat hien thong bao mau tim 'Ten tai khoan hoac mat khau cua ban co the khong dung' tren form Riot."""
+    if screen is None or screen.size == 0:
+        return False
+    try:
+        h, w = screen.shape[:2]
+        top_bg = screen[int(h * 0.04):int(h * 0.14), int(w * 0.45):int(w * 0.80)]
+        if top_bg.size == 0 or float(np.mean(top_bg)) < 200.0:
+            return False
+        roi = screen[int(h * 0.30):int(h * 0.48), int(w * 0.04):int(w * 0.96)]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        purple = cv2.inRange(hsv, (130, 85, 110), (165, 255, 255))
+        return cv2.countNonZero(purple) >= 450
+    except Exception:
+        return False
 
 
 def pick_next_account(
@@ -742,9 +786,15 @@ def login_account(
     log_fn=print,
 ) -> bool:
     """Dang nhap 1 acc cu the (tam tat Proxy ':0' de tranh loi TLS login):
-    - Neu require_fresh_login=True (khi dang doi acc): BAT BUOC phai thay man hinh dang nhap & gui tk/mk moi
-      truoc khi chap nhan is_at_lobby(sc), tranh nhan nham sanh acc cu!
+    - Co khoa theo tung device (tranh 2 luong cung go 2 acc vao 1 o input).
+    - Luon xoa sach o input truoc khi go; neu bao sai TK/MK (chu tim) -> bam X dong form de reset trang.
+    - Neu require_fresh_login=True: BAT BUOC phai qua man hinh login & gui tk/mk moi truoc khi nhan sanh.
     """
+    dev_lock = _get_device_login_lock(device_id)
+    if not dev_lock.acquire(blocking=False):
+        log_fn(fmt_log(device_id, f"[LOGIN] Máy đang có luồng đăng nhập khác chạy -> bỏ qua gọi trùng cho {username}."))
+        return False
+
     saved_proxy = DEVICE_PROXY_MAP.get(device_id) or get_device_proxy(device_id)
     if saved_proxy:
         DEVICE_PROXY_MAP[device_id] = saved_proxy
@@ -755,6 +805,7 @@ def login_account(
     typed_pass = False
     submitted_at = 0.0
     submit_clicks = 0
+    wrong_pass_retries = 0
     saw_login_submit = not require_fresh_login
     logged_in = False
     start_t = time.time()
@@ -771,6 +822,24 @@ def login_account(
             if find_template(sc, "bao_loi_login.png"):
                 log_fn(fmt_log(device_id, f"[LOGIN] Acc {username} báo lỗi đăng nhập!"))
                 return False
+
+            if detect_wrong_credentials_banner(sc):
+                wrong_pass_retries += 1
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"[LOGIN] Báo sai TK/MK cho {username} (lần {wrong_pass_retries}/2) -> bấm X đóng form xóa sạch ô nhập!",
+                    )
+                )
+                adb_tap(device_id, *POS_LOGIN_WEBVIEW_CLOSE)
+                time.sleep(2.5)
+                if wrong_pass_retries >= 2:
+                    return False
+                typed_user = False
+                typed_pass = False
+                submitted_at = 0.0
+                submit_clicks = 0
+                continue
 
             stage_now = read_round_stage(sc)
             if (stage_now is not None and stage_now <= (1, 3)) or find_template(sc, "nhay_tran.png", threshold=0.75):
@@ -815,15 +884,11 @@ def login_account(
                 typed_pass = False
                 submitted_at = 0.0
                 submit_clicks = 0
-                time.sleep(2.0)
+                time.sleep(2.5)
                 continue
 
             pos_arrow = find_login_submit_arrow(sc)
-            fields_already_filled = (
-                find_template(sc, "input_username.png", threshold=0.75) is None
-                and find_template(sc, "input_password.png", threshold=0.75) is None
-            )
-            if pos_arrow and ((typed_user and typed_pass) or (fields_already_filled and not is_at_lobby(sc))):
+            if pos_arrow and typed_user and typed_pass:
                 if submit_clicks == 0 or (time.time() - submitted_at >= 10.0 and submit_clicks < 2):
                     adb_tap(device_id, *pos_arrow)
                     submitted_at = time.time()
@@ -840,25 +905,36 @@ def login_account(
 
             if not (typed_user and typed_pass):
                 pos_u = find_template(sc, "input_username.png", threshold=0.75)
+                pos_p = find_template(sc, "input_password.png", threshold=0.75)
+
+                if pos_u is None and pos_p is None and pos_arrow is not None and not is_at_lobby(sc):
+                    log_fn(fmt_log(device_id, "[LOGIN] Form đăng nhập đang dính chữ cũ -> bấm X đóng & mở lại form trống..."))
+                    adb_tap(device_id, *POS_LOGIN_WEBVIEW_CLOSE)
+                    time.sleep(2.5)
+                    continue
+
                 if pos_u and not typed_user:
-                    adb_tap(device_id, *pos_u)
-                    time.sleep(0.35)
+                    adb_tap(device_id, pos_u[0] + 20, pos_u[1] + 10)
+                    time.sleep(0.75)
+                    adb_clear_input_field(device_id, max_chars=28)
+                    time.sleep(0.25)
                     adb_input_text(device_id, username)
                     typed_user = True
-                    time.sleep(0.45)
+                    time.sleep(0.6)
 
-                pos_p = find_template(sc, "input_password.png", threshold=0.75)
                 if pos_p and not typed_pass:
-                    adb_tap(device_id, *pos_p)
-                    time.sleep(0.35)
+                    adb_tap(device_id, pos_p[0] + 20, pos_p[1] + 10)
+                    time.sleep(0.75)
+                    adb_clear_input_field(device_id, max_chars=28)
+                    time.sleep(0.25)
                     adb_input_text(device_id, password)
                     typed_pass = True
-                    time.sleep(0.55)
+                    time.sleep(0.7)
 
                 if typed_user and typed_pass:
                     if pos_u:
                         adb_tap(device_id, max(40, pos_u[0] - 80), max(30, pos_u[1] - 60))
-                        time.sleep(0.6)
+                        time.sleep(0.7)
                     sc2 = adb_screencap(device_id)
                     pos_arrow2 = find_login_submit_arrow(sc2)
                     if pos_arrow2:
@@ -869,7 +945,7 @@ def login_account(
                         log_fn(
                             fmt_log(
                                 device_id,
-                                f"[LOGIN] Đã điền {username} & bấm nút mũi tên đỏ -> đang chờ vào game/huấn luyện...",
+                                f"[LOGIN] Đã điền sạch {username} & bấm nút mũi tên đỏ -> đang chờ vào game/huấn luyện...",
                             )
                         )
                         time.sleep(3.5)
@@ -877,6 +953,7 @@ def login_account(
 
             time.sleep(2.0)
     finally:
+        dev_lock.release()
         if saved_proxy:
             ensure_system_ca_cert(device_id, log_fn=log_fn)
             set_device_proxy(device_id, saved_proxy)
@@ -897,6 +974,7 @@ def is_at_login_screen(screen) -> bool:
         find_template(screen, "nut_login_main.png", threshold=0.78)
         or find_template(screen, "input_username.png", threshold=0.78)
         or find_template(screen, "input_password.png", threshold=0.78)
+        or detect_wrong_credentials_banner(screen)
     )
 
 
