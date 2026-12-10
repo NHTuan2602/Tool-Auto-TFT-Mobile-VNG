@@ -512,7 +512,7 @@ def login_account(
                     time.sleep(1.5)
                     break
             else:
-                pos_btn = find_template(sc, "nut_login_main.png")
+                pos_btn = find_template(sc, "nut_login_main.png", threshold=0.72)
                 if pos_btn:
                     adb_tap(device_id, *pos_btn)
                     typed_user = False
@@ -521,7 +521,7 @@ def login_account(
                     time.sleep(2.0)
                     continue
 
-                pos_u = find_template(sc, "input_username.png")
+                pos_u = find_template(sc, "input_username.png", threshold=0.72)
                 if pos_u and not typed_user:
                     adb_tap(device_id, *pos_u)
                     time.sleep(0.3)
@@ -529,7 +529,7 @@ def login_account(
                     typed_user = True
                     time.sleep(0.4)
 
-                pos_p = find_template(sc, "input_password.png")
+                pos_p = find_template(sc, "input_password.png", threshold=0.72)
                 if pos_p and not typed_pass:
                     adb_tap(device_id, *pos_p)
                     time.sleep(0.3)
@@ -537,7 +537,7 @@ def login_account(
                     typed_pass = True
                     time.sleep(0.4)
 
-                pos_next = find_template(sc, "nut_mui_ten.png", threshold=0.80)
+                pos_next = find_template(sc, "nut_mui_ten.png", threshold=0.75)
                 if pos_next and typed_user and typed_pass and not submitted:
                     adb_tap(device_id, *pos_next)
                     submitted = True
@@ -557,6 +557,16 @@ def login_account(
     return logged_in
 
 
+def is_at_login_screen(screen) -> bool:
+    if screen is None:
+        return False
+    return bool(
+        find_template(screen, "nut_login_main.png", threshold=0.72)
+        or find_template(screen, "input_username.png", threshold=0.72)
+        or find_template(screen, "input_password.png", threshold=0.72)
+    )
+
+
 def auto_fill_login_if_needed(
     device_id: str,
     accounts_file: str = FILE_ACCOUNTS,
@@ -568,21 +578,20 @@ def auto_fill_login_if_needed(
     Returns (username, password) if logged in, else None.
     """
     sc = adb_screencap(device_id)
+    if sc is None:
+        return None
     if is_at_lobby(sc) or read_round_stage(sc) is not None:
         return None
 
-    if not (
-        find_template(sc, "nut_login_main.png")
-        or find_template(sc, "input_username.png")
-        or find_template(sc, "input_password.png")
-    ):
+    if not is_at_login_screen(sc):
         return None
 
     acc = pick_next_account(accounts_file=accounts_file, done_file=done_file)
     if not acc:
-        log_fn(fmt_log(device_id, f"Hết acc 'Thành công' trong {os.path.basename(accounts_file)} để tự điền."))
+        log_fn(fmt_log(device_id, f"Phát hiện màn hình Đăng nhập nhưng hết acc 'Thành công' trong {os.path.basename(accounts_file)}!"))
         return None
     username, password = acc
+    log_fn(fmt_log(device_id, f"[LOGIN] Phát hiện nút Đăng nhập -> tự đăng nhập acc: {username}"))
     ok = login_account(device_id, username, password, stop_flag=stop_flag, log_fn=log_fn)
     return (username, password) if ok else None
 

@@ -1,3 +1,4 @@
+import base64
 import os
 import shutil
 import socket
@@ -186,6 +187,18 @@ class TFTHybridApp:
             command=self.on_replay_pengu_all,
             width=20,
         ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            btns2,
+            text="Chụp & Cắt ảnh (LD)",
+            command=self.on_capture_and_crop,
+            width=21,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            btns2,
+            text="Đăng nhập ngay",
+            command=self.on_login_now,
+            width=16,
+        ).pack(side=tk.LEFT)
 
         self.log_box = scrolledtext.ScrolledText(frm, height=24, state=tk.DISABLED, font=("Consolas", 9))
         self.log_box.pack(fill=tk.BOTH, expand=True)
@@ -333,6 +346,147 @@ class TFTHybridApp:
                     self.log(core.fmt_log(dev, f"Lỗi replay Pengu: {e}"))
 
         threading.Thread(target=_run, daemon=True).start()
+
+    def on_login_now(self):
+        devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]
+        if not devices:
+            self.log(core.fmt_log("LOGIN", "Chưa có thiết bị ADB."))
+            return
+        acc_file = self.accounts_file_var.get().strip() or core.FILE_ACCOUNTS
+        self.stop_requested = False
+
+        def _do_login():
+            for dev in devices:
+                res = core.auto_fill_login_if_needed(
+                    dev,
+                    accounts_file=acc_file,
+                    done_file=core.FILE_DONE_20,
+                    stop_flag=lambda: self.stop_requested,
+                    log_fn=self.log,
+                )
+                if not res:
+                    self.log(core.fmt_log(dev, "Không thấy nút Đăng nhập (hoặc đã vào sảnh / hết acc)."))
+
+        threading.Thread(target=_do_login, daemon=True).start()
+
+    def on_capture_and_crop(self):
+        devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]
+        if not devices:
+            self.log(core.fmt_log("CHỤP ẢNH", "Chưa có thiết bị ADB."))
+            return
+        dev = devices[0]
+
+        def _grab():
+            sc = core.adb_screencap(dev)
+            if sc is None:
+                self.log(core.fmt_log("CHỤP ẢNH", f"Không chụp được màn hình từ {dev}."))
+                return
+            full_path = os.path.join(APP_DIR, "anh_goc_full.png")
+            core.cv2.imwrite(full_path, sc)
+            self.log(core.fmt_log("CHỤP ẢNH", f"Đã chụp {dev} ({sc.shape[1]}x{sc.shape[0]}) -> anh_goc_full.png"))
+            self.root.after(0, lambda: self._open_crop_window(dev, sc, full_path))
+
+        threading.Thread(target=_grab, daemon=True).start()
+
+    def _open_crop_window(self, device_id: str, screen_bgr, full_path: str):
+        win = tk.Toplevel(self.root)
+        win.title(f"Cắt ảnh mẫu - {device_id} (kéo chuột khoanh vùng -> Lưu)")
+        win.resizable(False, False)
+
+        state = {"img": screen_bgr, "scale": 1.0, "rect": None, "start": None, "box": None, "photo": None}
+
+        top = ttk.Frame(win, padding=6)
+        top.pack(fill=tk.X)
+        ttk.Label(top, text="Tên file lưu vào img_data/:").pack(side=tk.LEFT, padx=(0, 4))
+        name_var = tk.StringVar(value="mau_moi.png")
+        ttk.Entry(top, textvariable=name_var, width=26).pack(side=tk.LEFT, padx=(0, 6))
+        coord_var = tk.StringVar(value="Kéo chuột trên ảnh để khoanh vùng cần cắt")
+
+        canvas = tk.Canvas(win, width=960, height=540, cursor="cross", bg="#111")
+        canvas.pack(padx=6, pady=(0, 4))
+
+        def _render(img_bgr):
+            h, w = img_bgr.shape[:2]
+            sc_ratio = min(960.0 / w, 540.0 / h)
+            nw, nh = max(1, int(w * sc_ratio)), max(1, int(h * sc_ratio))
+            resized = core.cv2.resize(img_bgr, (nw, nh), interpolation=core.cv2.INTER_AREA)
+            ok, buf = core.cv2.imencode(".png", resized)
+            if not ok:
+                return
+            b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+            photo = tk.PhotoImage(data=b64)
+            state["img"] = img_bgr
+            state["scale"] = sc_ratio
+            state["photo"] = photo
+            state["box"] = None
+            canvas.configure(width=nw, height=nh)
+            canvas.delete("all")
+            canvas.create_image(0, 0, anchor=tk.NW, image=photo)
+
+        def _on_down(ev):
+            state["start"] = (ev.x, ev.y)
+            if state["rect"]:
+                canvas.delete(state["rect"])
+            state["rect"] = canvas.create_rectangle(ev.x, ev.y, ev.x, ev.y, outline="#ef4444", width=2)
+
+        def _on_drag(ev):
+            if not state["start"] or not state["rect"]:
+                return
+            x0, y0 = state["start"]
+            canvas.coords(state["rect"], x0, y0, ev.x, ev.y)
+            sc_r = state["scale"]
+            ox1, oy1 = int(min(x0, ev.x) / sc_r), int(min(y0, ev.y) / sc_r)
+            ox2, oy2 = int(max(x0, ev.x) / sc_r), int(max(y0, ev.y) / sc_r)
+            coord_var.set(f"Vùng chọn gốc: ({ox1}, {oy1}) -> ({ox2}, {oy2}) | {ox2 - ox1}x{oy2 - oy1}px")
+
+        def _on_up(ev):
+            if not state["start"]:
+                return
+            x0, y0 = state["start"]
+            sc_r = state["scale"]
+            h, w = state["img"].shape[:2]
+            ox1 = max(0, min(w, int(min(x0, ev.x) / sc_r)))
+            oy1 = max(0, min(h, int(min(y0, ev.y) / sc_r)))
+            ox2 = max(0, min(w, int(max(x0, ev.x) / sc_r)))
+            oy2 = max(0, min(h, int(max(y0, ev.y) / sc_r)))
+            if ox2 - ox1 >= 4 and oy2 - oy1 >= 4:
+                state["box"] = (ox1, oy1, ox2, oy2)
+                coord_var.set(f"Đã chọn: ({ox1}, {oy1}) -> ({ox2}, {oy2}) | {ox2 - ox1}x{oy2 - oy1}px")
+
+        def _save_crop():
+            if not state["box"]:
+                messagebox.showwarning("Chưa khoanh vùng", "Hãy kéo chuột khoanh vùng cần cắt trước!", parent=win)
+                return
+            fname = name_var.get().strip()
+            if not fname:
+                messagebox.showwarning("Thiếu tên file", "Nhập tên file (VD: nut_login_main.png)!", parent=win)
+                return
+            if not fname.lower().endswith(".png"):
+                fname += ".png"
+            x1, y1, x2, y2 = state["box"]
+            crop = state["img"][y1:y2, x1:x2]
+            os.makedirs(core.IMG_PATH, exist_ok=True)
+            out_path = os.path.join(core.IMG_PATH, fname)
+            core.cv2.imwrite(out_path, crop)
+            self.log(core.fmt_log("CẮT ẢNH", f"Đã lưu mẫu: img_data/{fname} ({x2 - x1}x{y2 - y1}px)"))
+            coord_var.set(f"ĐÃ LƯU: img_data/{fname} ({x2 - x1}x{y2 - y1}px)")
+
+        def _recapture():
+            sc_new = core.adb_screencap(device_id)
+            if sc_new is not None:
+                core.cv2.imwrite(full_path, sc_new)
+                _render(sc_new)
+                coord_var.set("Đã chụp ảnh mới -> kéo chuột khoanh vùng!")
+
+        ttk.Button(top, text="Lưu vào img_data", command=_save_crop, width=16).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(top, text="Chụp lại", command=_recapture, width=10).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(top, text="Mở ảnh gốc", command=lambda: os.startfile(full_path), width=12).pack(side=tk.LEFT)
+        ttk.Label(win, textvariable=coord_var, foreground="#1d4ed8").pack(anchor=tk.W, padx=8, pady=(0, 6))
+
+        canvas.bind("<ButtonPress-1>", _on_down)
+        canvas.bind("<B1-Motion>", _on_drag)
+        canvas.bind("<ButtonRelease-1>", _on_up)
+        _render(screen_bgr)
 
     def on_load_banners(self):
         def _load():
@@ -539,15 +693,13 @@ class TFTHybridApp:
     def _run_rescan_worker(self, device_id: str, session_path: str):
         try:
             acc_file = self.accounts_file_var.get().strip() or core.FILE_ACCOUNTS
-            logged_acc = None
-            if self.auto_login_var.get():
-                logged_acc = core.auto_fill_login_if_needed(
-                    device_id,
-                    accounts_file=acc_file,
-                    done_file=core.FILE_DONE_20,
-                    stop_flag=lambda: self.stop_requested,
-                    log_fn=self.log,
-                )
+            logged_acc = core.auto_fill_login_if_needed(
+                device_id,
+                accounts_file=acc_file,
+                done_file=core.FILE_DONE_20,
+                stop_flag=lambda: self.stop_requested,
+                log_fn=self.log,
+            )
             target = int(self.matches_var.get().strip() or "20")
             client, p20 = core.refresh_account_session_and_progress(
                 device_id,
@@ -616,15 +768,13 @@ class TFTHybridApp:
     def _run_worker(self, device_id: str, session_path: str):
         try:
             acc_file = self.accounts_file_var.get().strip() or core.FILE_ACCOUNTS
-            logged_acc = None
-            if self.auto_login_var.get():
-                logged_acc = core.auto_fill_login_if_needed(
-                    device_id,
-                    accounts_file=acc_file,
-                    done_file=core.FILE_DONE_20,
-                    stop_flag=lambda: self.stop_requested,
-                    log_fn=self.log,
-                )
+            logged_acc = core.auto_fill_login_if_needed(
+                device_id,
+                accounts_file=acc_file,
+                done_file=core.FILE_DONE_20,
+                stop_flag=lambda: self.stop_requested,
+                log_fn=self.log,
+            )
             mode = self.mode_var.get()
             need_api_now = mode in (MODE_CHECK, MODE_SPIN)
             session_data = core.wait_for_session_file(
