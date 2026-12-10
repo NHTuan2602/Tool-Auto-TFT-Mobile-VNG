@@ -120,6 +120,7 @@ POS_SHOP_TOGGLE = (1195, 645)
 POS_SHOP_SLOTS = [(357, 150), (561, 150), (765, 150), (969, 150), (1173, 150)]
 POS_CLOSE_SHOP = (640, 420)
 POS_SETTINGS = (1085, 42)
+POS_LOBBY_SETTINGS = (1170, 42)
 POS_SURRENDER = (466, 584)
 POS_CONFIRM_SURRENDER = (732, 420)
 POS_CONFIRM_PENGU_SKIP = (732, 460)
@@ -591,47 +592,52 @@ def check_and_skip_tutorial_if_nhay_tran(device_id: str, client: "TFTApiClient |
 
 
 def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> str | None:
-    """Tu dong thoat Hanh trinh Pengu bang UI: pengu_tiep_tuc -> pengu_skip_icon -> pengu_bo_qua -> tich -> xpengumoitao."""
+    """Tu dong thoat Hanh trinh Pengu bang UI: pengu_tiep_tuc -> pengu_skip_icon -> pengu_bo_qua -> tich (✓) -> xpengumoitao (X)."""
     if screen is None:
         return None
-    pos_x = find_template(screen, "xpengumoitao.png", threshold=0.70)
-    if pos_x:
-        log_fn(fmt_log(device_id, "[PENGU] Bấm dấu X (xpengumoitao.png) tắt popup để hiện sảnh..."))
-        adb_tap(device_id, *pos_x)
-        time.sleep(1.5)
-        return "xpengumoitao"
+    has_tich = find_template(screen, "tich.png", threshold=0.70) is not None
+    if not has_tich:
+        pos_x = find_template(screen, "xpengumoitao.png", threshold=0.74)
+        if pos_x:
+            log_fn(fmt_log(device_id, "[PENGU] Bấm dấu X (xpengumoitao.png) tắt popup để hiện sảnh..."))
+            adb_tap(device_id, *pos_x)
+            time.sleep(1.5)
+            return "xpengumoitao"
 
     def _finish_bo_qua_and_close():
+        clicked_tich = False
         for _ in range(5):
             time.sleep(1.2)
             sc_t = adb_screencap(device_id)
-            pos_x_now = find_template(sc_t, "xpengumoitao.png", threshold=0.70)
-            if pos_x_now:
-                log_fn(fmt_log(device_id, "[PENGU] Bấm xpengumoitao.png tắt popup để hiện sảnh..."))
-                adb_tap(device_id, *pos_x_now)
-                time.sleep(1.5)
-                return
-            pos_ok = find_template(sc_t, "tich.png", threshold=0.72)
+            pos_ok = find_template(sc_t, "tich.png", threshold=0.70)
             if pos_ok:
                 log_fn(fmt_log(device_id, "[PENGU] Bấm dấu tích ✓ xác nhận bỏ qua Pengu..."))
                 adb_tap(device_id, *pos_ok)
+                clicked_tich = True
                 break
-        else:
+        if not clicked_tich:
             adb_tap(device_id, *POS_CONFIRM_PENGU_SKIP)
 
-        for _ in range(7):
-            time.sleep(1.3)
+        for _ in range(6):
+            time.sleep(1.4)
             sc_x = adb_screencap(device_id)
-            pos_x2 = find_template(sc_x, "xpengumoitao.png", threshold=0.70)
+            if find_template(sc_x, "tich.png", threshold=0.70):
+                p_ok2 = find_template(sc_x, "tich.png", threshold=0.70)
+                if p_ok2:
+                    adb_tap(device_id, *p_ok2)
+                continue
+            pos_x2 = find_template(sc_x, "xpengumoitao.png", threshold=0.74)
             if pos_x2:
                 log_fn(fmt_log(device_id, "[PENGU] Tắt popup sau skip bằng xpengumoitao.png để hiện sảnh..."))
                 adb_tap(device_id, *pos_x2)
                 time.sleep(1.5)
                 break
+            if is_at_lobby(sc_x) and not find_template(sc_x, "pengu_skip_icon.png", threshold=0.74):
+                break
 
     pos_bq = find_template(screen, "pengu_bo_qua.png", threshold=0.75)
     if pos_bq:
-        log_fn(fmt_log(device_id, "[PENGU] Bấm BỎ QUA -> chờ xác nhận..."))
+        log_fn(fmt_log(device_id, "[PENGU] Bấm BỎ QUA -> chờ dấu tích ✓..."))
         adb_tap(device_id, *pos_bq)
         _finish_bo_qua_and_close()
         return "pengu_bo_qua"
@@ -662,10 +668,11 @@ def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> st
 
 
 def logout_current_account(device_id: str, stop_flag=None, log_fn=print) -> bool:
-    """Dang xuat acc hien tai bang nut caidatsanh.png -> nut_dang_xuat.png (ve man hinh Login)."""
+    """Dang xuat acc hien tai bang nut caidatsanh.png (hoac toa do banh rang sanh) -> nut_dang_xuat.png."""
     log_fn(fmt_log(device_id, "[ĐỔI ACC] Đang đăng xuất tài khoản hiện tại (caidatsanh -> Đăng xuất)..."))
     start_t = time.time()
-    while time.time() - start_t < 100:
+    lobby_no_gear_hits = 0
+    while time.time() - start_t < 110:
         if stop_flag and stop_flag():
             return False
         sc = adb_screencap(device_id)
@@ -676,28 +683,30 @@ def logout_current_account(device_id: str, stop_flag=None, log_fn=print) -> bool
             log_fn(fmt_log(device_id, "[ĐỔI ACC] Đã đăng xuất về màn hình Đăng nhập!"))
             return True
 
+        pos_out = find_template(sc, "nut_dang_xuat.png", threshold=0.72)
+        if pos_out:
+            log_fn(fmt_log(device_id, "[ĐỔI ACC] Bấm nút ĐĂNG XUẤT..."))
+            adb_tap(device_id, *pos_out)
+            time.sleep(1.4)
+            sc2 = adb_screencap(device_id)
+            p_tich = find_template(sc2, "tich.png", threshold=0.72)
+            if p_tich:
+                adb_tap(device_id, *p_tich)
+            else:
+                p_out2 = find_template(sc2, "nut_dang_xuat.png", threshold=0.72)
+                if p_out2:
+                    adb_tap(device_id, *p_out2)
+            time.sleep(3.5)
+            continue
+
         popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
         if popup:
             time.sleep(1.5)
             continue
 
-        pos_out = find_template(sc, "nut_dang_xuat.png", threshold=0.75)
-        if pos_out:
-            adb_tap(device_id, *pos_out)
-            time.sleep(1.2)
-            sc2 = adb_screencap(device_id)
-            p_tich = find_template(sc2, "tich.png", threshold=0.75)
-            if p_tich:
-                adb_tap(device_id, *p_tich)
-            else:
-                p_out2 = find_template(sc2, "nut_dang_xuat.png", threshold=0.75)
-                if p_out2:
-                    adb_tap(device_id, *p_out2)
-            time.sleep(3.0)
-            continue
-
-        pos_set = find_template(sc, "caidatsanh.png", threshold=0.75) or find_template(sc, "nut_cai_dat.png", threshold=0.75)
+        pos_set = find_template(sc, "caidatsanh.png", threshold=0.68) or find_template(sc, "nut_cai_dat.png", threshold=0.72)
         if pos_set:
+            lobby_no_gear_hits = 0
             adb_tap(device_id, *pos_set)
             time.sleep(2.0)
             continue
@@ -707,10 +716,19 @@ def logout_current_account(device_id: str, stop_flag=None, log_fn=print) -> bool
             time.sleep(1.5)
             continue
 
+        if find_template(sc, "nut_choi.png", threshold=0.75):
+            lobby_no_gear_hits += 1
+            if lobby_no_gear_hits >= 2:
+                log_fn(fmt_log(device_id, "[ĐỔI ACC] Ở sảnh chính -> bấm tọa độ bánh răng Cài đặt (1170, 42)..."))
+                adb_tap(device_id, *POS_LOBBY_SETTINGS)
+                lobby_no_gear_hits = 0
+                time.sleep(2.0)
+                continue
+
         ensure_tft_foreground(device_id)
         time.sleep(2.0)
 
-    log_fn(fmt_log(device_id, "[ĐỔI ACC] Chưa thấy nút Đăng xuất sau 100s -> thử reset game."))
+    log_fn(fmt_log(device_id, "[ĐỔI ACC] Chưa đăng xuất được sau 110s -> thử reset game!"))
     restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
     return False
 
@@ -719,14 +737,13 @@ def login_account(
     device_id: str,
     username: str,
     password: str,
+    require_fresh_login: bool = False,
     stop_flag=None,
     log_fn=print,
 ) -> bool:
     """Dang nhap 1 acc cu the (tam tat Proxy ':0' de tranh loi TLS login):
-    - Khong chuyen qua lai 2 o input; dien xong la auto bam nut mui ten do ngay.
-    - Cho lau (420s) de acc moi tai/load xong tran luyen tap ma khong reset lien tuc.
-    - Tu bo qua Huan luyen (Nhay tran -> tich.png) va Hanh trinh Pengu (1/2/3/tich.png).
-    - Sau khi vao sanh sach se: bat lai Proxy + restart 1 lan de mitmdump bat token moi.
+    - Neu require_fresh_login=True (khi dang doi acc): BAT BUOC phai thay man hinh dang nhap & gui tk/mk moi
+      truoc khi chap nhan is_at_lobby(sc), tranh nhan nham sanh acc cu!
     """
     saved_proxy = DEVICE_PROXY_MAP.get(device_id) or get_device_proxy(device_id)
     if saved_proxy:
@@ -738,6 +755,7 @@ def login_account(
     typed_pass = False
     submitted_at = 0.0
     submit_clicks = 0
+    saw_login_submit = not require_fresh_login
     logged_in = False
     start_t = time.time()
 
@@ -758,6 +776,7 @@ def login_account(
             if (stage_now is not None and stage_now <= (1, 3)) or find_template(sc, "nhay_tran.png", threshold=0.75):
                 log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Phát hiện trận luyện tập acc mới -> Cài đặt -> Nhảy trận -> ✓!"))
                 skip_tutorial_ui(device_id, client=None, log_fn=log_fn)
+                saw_login_submit = True
                 time.sleep(5.0)
                 continue
 
@@ -773,7 +792,7 @@ def login_account(
                     time.sleep(1.5)
                     continue
 
-            if is_at_lobby(sc):
+            if is_at_lobby(sc) and saw_login_submit:
                 log_fn(fmt_log(device_id, f"[LOGIN] {username} đã vào sảnh thành công (đã qua huấn luyện/Pengu)!"))
                 logged_in = True
                 break
@@ -789,7 +808,7 @@ def login_account(
             if handled_onboarding:
                 continue
 
-            pos_btn = find_template(sc, "nut_login_main.png", threshold=0.72)
+            pos_btn = find_template(sc, "nut_login_main.png", threshold=0.75)
             if pos_btn:
                 adb_tap(device_id, *pos_btn)
                 typed_user = False
@@ -801,14 +820,15 @@ def login_account(
 
             pos_arrow = find_login_submit_arrow(sc)
             fields_already_filled = (
-                find_template(sc, "input_username.png", threshold=0.72) is None
-                and find_template(sc, "input_password.png", threshold=0.72) is None
+                find_template(sc, "input_username.png", threshold=0.75) is None
+                and find_template(sc, "input_password.png", threshold=0.75) is None
             )
-            if pos_arrow and ((typed_user and typed_pass) or fields_already_filled):
+            if pos_arrow and ((typed_user and typed_pass) or (fields_already_filled and not is_at_lobby(sc))):
                 if submit_clicks == 0 or (time.time() - submitted_at >= 10.0 and submit_clicks < 2):
                     adb_tap(device_id, *pos_arrow)
                     submitted_at = time.time()
                     submit_clicks += 1
+                    saw_login_submit = True
                     log_fn(
                         fmt_log(
                             device_id,
@@ -819,7 +839,7 @@ def login_account(
                     continue
 
             if not (typed_user and typed_pass):
-                pos_u = find_template(sc, "input_username.png", threshold=0.72)
+                pos_u = find_template(sc, "input_username.png", threshold=0.75)
                 if pos_u and not typed_user:
                     adb_tap(device_id, *pos_u)
                     time.sleep(0.35)
@@ -827,7 +847,7 @@ def login_account(
                     typed_user = True
                     time.sleep(0.45)
 
-                pos_p = find_template(sc, "input_password.png", threshold=0.72)
+                pos_p = find_template(sc, "input_password.png", threshold=0.75)
                 if pos_p and not typed_pass:
                     adb_tap(device_id, *pos_p)
                     time.sleep(0.35)
@@ -845,6 +865,7 @@ def login_account(
                         adb_tap(device_id, *pos_arrow2)
                         submitted_at = time.time()
                         submit_clicks = 1
+                        saw_login_submit = True
                         log_fn(
                             fmt_log(
                                 device_id,
@@ -867,13 +888,15 @@ def login_account(
 
 
 def is_at_login_screen(screen) -> bool:
+    """Chi nhan dien dung man hinh Dang nhap Riot (KHONG dung find_login_submit_arrow de tranh nhan nham o sanh)."""
     if screen is None:
         return False
+    if is_at_lobby(screen) or read_round_stage(screen) is not None:
+        return False
     return bool(
-        find_template(screen, "nut_login_main.png", threshold=0.72)
-        or find_template(screen, "input_username.png", threshold=0.72)
-        or find_template(screen, "input_password.png", threshold=0.72)
-        or find_login_submit_arrow(screen)
+        find_template(screen, "nut_login_main.png", threshold=0.78)
+        or find_template(screen, "input_username.png", threshold=0.78)
+        or find_template(screen, "input_password.png", threshold=0.78)
     )
 
 
@@ -1024,6 +1047,8 @@ def dismiss_known_popup(device_id: str, screen, log_fn=print, stop_flag=None) ->
     if screen is None:
         return None
     for tpl, thr in POPUP_TEMPLATES:
+        if tpl == "xpengumoitao.png" and find_template(screen, "tich.png", threshold=0.70):
+            continue
         pos = find_template(screen, tpl, threshold=thr)
         if pos:
             if tpl == "nut_ket_noi_lai.png":
@@ -2635,6 +2660,18 @@ def run_single_match_spin_out(
             return
 
         log_fn(fmt_log(device_id, "[CĐ1 ĐỔI ACC] Tự động ĐĂNG XUẤT & đăng nhập acc 'Thành công' tiếp theo..."))
+        old_puuid = client.puuid
+        logged_out = False
+        for _ in range(3):
+            if stop_flag and stop_flag():
+                return
+            if logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn):
+                logged_out = True
+                break
+        if not logged_out:
+            log_fn(fmt_log(device_id, "[CĐ1 ĐỔI ACC] Không đăng xuất được acc cũ sau 3 lần -> DỪNG để tránh đốt acc!"))
+            return
+
         switched = False
         while not switched:
             if stop_flag and stop_flag():
@@ -2649,10 +2686,14 @@ def run_single_match_spin_out(
                 )
                 return
             nxt_user, nxt_pass = nxt
-            logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
-            if stop_flag and stop_flag():
-                return
-            ok_login = login_account(device_id, nxt_user, nxt_pass, stop_flag=stop_flag, log_fn=log_fn)
+            ok_login = login_account(
+                device_id,
+                nxt_user,
+                nxt_pass,
+                require_fresh_login=True,
+                stop_flag=stop_flag,
+                log_fn=log_fn,
+            )
             if stop_flag and stop_flag():
                 return
             if not ok_login:
@@ -2667,6 +2708,10 @@ def run_single_match_spin_out(
             )
             if stop_flag and stop_flag():
                 return
+            if old_puuid and new_client.puuid == old_puuid:
+                log_fn(fmt_log(device_id, "[CĐ1 ĐỔI ACC] PUUID vẫn trùng acc cũ -> đăng xuất lại rồi thử tiếp!"))
+                logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                continue
             client = new_client
             log_fn(fmt_log(device_id, f"[CĐ1 ĐỔI ACC] Đã sang acc {cur_acc_user} ({client.puuid[:8]}...) -> bắt đầu cày 1 trận & quay!"))
             switched = True
@@ -2907,6 +2952,18 @@ def run_farm_loop(
                     f"Đã đủ {completed}/{max_matches} trận -> Tự động ĐĂNG XUẤT & đổi sang acc 'Thành công' tiếp theo...",
                 )
             )
+            old_puuid = client.puuid
+            logged_out = False
+            for _ in range(3):
+                if stop_flag and stop_flag():
+                    return
+                if logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn):
+                    logged_out = True
+                    break
+            if not logged_out:
+                log_fn(fmt_log(device_id, "[ĐỔI ACC] Không đăng xuất được acc cũ sau 3 lần -> DỪNG để tránh đốt acc!"))
+                return
+
             switched = False
             while not switched:
                 if stop_flag and stop_flag():
@@ -2921,10 +2978,14 @@ def run_farm_loop(
                     )
                     return
                 nxt_user, nxt_pass = nxt
-                logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
-                if stop_flag and stop_flag():
-                    return
-                ok_login = login_account(device_id, nxt_user, nxt_pass, stop_flag=stop_flag, log_fn=log_fn)
+                ok_login = login_account(
+                    device_id,
+                    nxt_user,
+                    nxt_pass,
+                    require_fresh_login=True,
+                    stop_flag=stop_flag,
+                    log_fn=log_fn,
+                )
                 if stop_flag and stop_flag():
                     return
                 if not ok_login:
@@ -2940,6 +3001,10 @@ def run_farm_loop(
                 )
                 if stop_flag and stop_flag():
                     return
+                if old_puuid and new_client.puuid == old_puuid:
+                    log_fn(fmt_log(device_id, "[ĐỔI ACC] PUUID vẫn trùng acc cũ -> đăng xuất lại rồi thử tiếp!"))
+                    logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                    continue
                 client = new_client
                 completed = p20_new[0] if p20_new is not None else 0
                 log_fn(
