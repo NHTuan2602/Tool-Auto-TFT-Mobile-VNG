@@ -10,6 +10,32 @@ DEFAULT_SESSION_FILE = os.environ.get(
     os.path.join(BASE_DIR, "current_session.json"),
 )
 SESSIONS_DIR = os.path.join(BASE_DIR, "sessions")
+PENGU_RECORD_FLAG = os.path.join(BASE_DIR, "pengu_record.flag")
+PENGU_RECORD_RAW = os.path.join(BASE_DIR, "pengu_record_raw.jsonl")
+
+PENGU_IGNORE_PATH_PARTS = (
+    "/parties-ledge/",
+    "/team-builder-ledge/",
+    "/missions/tags",
+    "/telemetry",
+    "/metrics",
+    "/logs",
+)
+
+
+def _templatize_pengu_str(text: str, puuid: str, account_id, region: str) -> str:
+    if not text:
+        return text
+    out = text
+    if puuid:
+        out = out.replace(puuid, "{puuid}")
+    act = str(account_id or "").strip()
+    if len(act) >= 6:
+        out = out.replace(act, "{account_id}")
+    if region:
+        out = out.replace(f"/{region}/", "/{region}/")
+        out = out.replace(f"region={region}", "region={region}")
+    return out
 
 
 def decode_jwt_payload(token: str) -> dict:
@@ -130,6 +156,49 @@ class TokenSniffer:
         write_json_atomic(DEFAULT_SESSION_FILE, data)
         write_json_atomic(sub_path, data)
         print(f"[token_sniffer] saved puuid={sub} exp_in={exp - int(time.time())}s has_uit={bool(data['user_info_token'])}")
+
+    def response(self, flow: http.HTTPFlow):
+        if not os.path.exists(PENGU_RECORD_FLAG):
+            return
+        if not flow.response or not (200 <= flow.response.status_code < 300):
+            return
+        method = (flow.request.method or "").upper()
+        if method not in ("POST", "PUT", "PATCH", "DELETE"):
+            return
+
+        host = flow.request.pretty_host
+        is_lol = "lol.sgp.pvp.net" in host
+        is_pp = "pp.sgp.pvp.net" in host
+        if not is_lol and not is_pp:
+            return
+
+        path = flow.request.path
+        if any(ig in path for ig in PENGU_IGNORE_PATH_PARTS):
+            return
+
+        auth = flow.request.headers.get("authorization", "")
+        payload = decode_jwt_payload(auth[7:].strip()) if auth.startswith("Bearer ") else {}
+        cur_def = read_json_safe(DEFAULT_SESSION_FILE)
+        puuid = payload.get("sub") or cur_def.get("puuid", "")
+        account_id = payload.get("actid") or cur_def.get("account_id", "")
+        region = payload.get("reg") or cur_def.get("region", "VN2")
+
+        raw_body = flow.request.get_text(strict=False) or ""
+        rec = {
+            "ts": time.time(),
+            "method": method,
+            "host_type": "pp" if is_pp else "lol",
+            "path": _templatize_pengu_str(path, puuid, account_id, region),
+            "content_type": flow.request.headers.get("content-type", "application/json"),
+            "body": _templatize_pengu_str(raw_body, puuid, account_id, region),
+            "status": flow.response.status_code,
+        }
+        try:
+            with open(PENGU_RECORD_RAW, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            print(f"[token_sniffer] recorded pengu API: {method} {rec['host_type']} {rec['path']} -> {rec['status']}")
+        except Exception:
+            pass
 
 
 addons = [TokenSniffer()]

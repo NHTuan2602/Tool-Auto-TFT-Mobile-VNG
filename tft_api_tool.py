@@ -25,6 +25,10 @@ else:
     CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SESSION_FILE = os.path.join(CURRENT_DIR, "current_session.json")
+PENGU_RECORD_FLAG = os.path.join(CURRENT_DIR, "pengu_record.flag")
+PENGU_RECORD_RAW = os.path.join(CURRENT_DIR, "pengu_record_raw.jsonl")
+PENGU_TEMPLATE_FILE = os.path.join(CURRENT_DIR, "pengu_skip_template.json")
+PENGU_SKIPPED_PUUIDS: set[str] = set()
 FILE_WIN = os.path.join(CURRENT_DIR, "acc_trung.txt")
 FILE_LOG = os.path.join(CURRENT_DIR, "acc_da_lam.txt")
 IMG_PATH = os.path.join(CURRENT_DIR, "img_data")
@@ -738,6 +742,81 @@ def read_gold(screen) -> int | None:
     return None
 
 
+def load_pengu_template() -> list[dict]:
+    if not os.path.exists(PENGU_TEMPLATE_FILE):
+        return []
+    try:
+        with open(PENGU_TEMPLATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def has_pengu_template() -> bool:
+    return bool(load_pengu_template())
+
+
+def start_pengu_recording():
+    with FILE_LOCK:
+        for p in (PENGU_RECORD_RAW,):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+        with open(PENGU_RECORD_FLAG, "w", encoding="utf-8") as f:
+            f.write(str(int(time.time())))
+
+
+def stop_pengu_recording() -> list[dict]:
+    with FILE_LOCK:
+        try:
+            if os.path.exists(PENGU_RECORD_FLAG):
+                os.remove(PENGU_RECORD_FLAG)
+        except Exception:
+            pass
+
+        items: list[dict] = []
+        seen = set()
+        if os.path.exists(PENGU_RECORD_RAW):
+            try:
+                with open(PENGU_RECORD_RAW, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except Exception:
+                            continue
+                        key = (
+                            rec.get("method", ""),
+                            rec.get("host_type", "lol"),
+                            rec.get("path", ""),
+                            rec.get("body", ""),
+                        )
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        items.append(
+                            {
+                                "method": rec.get("method", "POST"),
+                                "host_type": rec.get("host_type", "lol"),
+                                "path": rec.get("path", ""),
+                                "content_type": rec.get("content_type", "application/json"),
+                                "body": rec.get("body", ""),
+                            }
+                        )
+            except Exception:
+                pass
+        if items:
+            with open(PENGU_TEMPLATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(items, f, indent=2, ensure_ascii=False)
+            PENGU_SKIPPED_PUUIDS.clear()
+        return items
+
+
 def decode_jwt_payload(token: str) -> dict:
     parts = token.split(".")
     if len(parts) < 2:
@@ -1153,6 +1232,73 @@ class TFTApiClient:
         except Exception:
             return None
 
+    def replay_skip_pengu(self, log_fn=print, force: bool = False) -> bool:
+        """Replay recorded 'Skip Pengu's Journey' API requests for the current account."""
+        steps = load_pengu_template()
+        if not steps:
+            return False
+        self.refresh_from_disk()
+        if not self.puuid:
+            return False
+        if not force and self.puuid in PENGU_SKIPPED_PUUIDS:
+            return True
+
+        def _render(text: str) -> str:
+            if not text:
+                return ""
+            return (
+                text.replace("{puuid}", self.puuid)
+                .replace("{account_id}", str(self.account_id or ""))
+                .replace("{region}", self.region or "VN2")
+            )
+
+        ok_count = 0
+        for idx, st in enumerate(steps, 1):
+            method = (st.get("method") or "POST").upper()
+            host_type = st.get("host_type", "lol")
+            path = _render(st.get("path", ""))
+            body = _render(st.get("body", ""))
+            ctype = st.get("content_type") or "application/json"
+
+            if host_type == "pp":
+                if not self.pp_bearer or time.time() >= (self.pp_exp - 10):
+                    log_fn(fmt_log("PENGU API", f"Bước {idx}/{len(steps)} cần pp_bearer chưa có -> bỏ qua."))
+                    continue
+                base_host = self.pp_host
+                token = self.pp_bearer
+            else:
+                if not self.bearer or self.is_expired(buffer_sec=5):
+                    log_fn(fmt_log("PENGU API", f"Bước {idx}/{len(steps)} cần bearer chưa có/hết hạn -> bỏ qua."))
+                    continue
+                base_host = self.host
+                token = self.bearer
+
+            url = f"{base_host}{path}"
+            hdr = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": ctype,
+                "User-Agent": self.user_agent,
+            }
+            try:
+                resp = self.http.request(
+                    method,
+                    url,
+                    headers=hdr,
+                    data=body.encode("utf-8") if body else None,
+                    timeout=15,
+                )
+                short_p = path.split("?")[0]
+                log_fn(fmt_log("PENGU API", f"[{self.puuid[:8]}] {method} {short_p} -> HTTP {resp.status_code}"))
+                if 200 <= resp.status_code < 300:
+                    ok_count += 1
+            except Exception as e:
+                log_fn(fmt_log("PENGU API", f"Lỗi gọi bước {idx}/{len(steps)}: {e}"))
+
+        if ok_count > 0:
+            PENGU_SKIPPED_PUUIDS.add(self.puuid)
+            return True
+        return False
+
 
 def classify_reward(name: str) -> str:
     low = name.lower()
@@ -1284,6 +1430,7 @@ def play_match_until_gg(
     acted = False
     completed_valid = False
     last_stage = None
+    last_stage_changed_at = time.time()
     target_stage_hits = 0
     inactive_hits = 0
     anr_hits = 0
@@ -1358,6 +1505,7 @@ def play_match_until_gg(
             if stage_info:
                 if stage_info != last_stage:
                     last_stage = stage_info
+                    last_stage_changed_at = time.time()
                     log_fn(fmt_log(device_id, f"Vòng đấu hiện tại: {stage_info[0]}-{stage_info[1]}"))
                 if stage_info >= (2, 7):
                     target_stage_hits += 1
@@ -1380,6 +1528,21 @@ def play_match_until_gg(
                 restarted_once = True
                 restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
                 match_start = time.time()
+                last_stage_changed_at = time.time()
+                continue
+
+            # Neu man hinh LD bi treo mai 1 vong (VD 1-4 hay 2-1) qua 5 phut -> reset game vao lai tran
+            if last_stage is not None and (time.time() - last_stage_changed_at > 300):
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"Màn hình treo ở vòng {last_stage[0]}-{last_stage[1]} quá 5 phút -> reset game vào lại trận!",
+                    )
+                )
+                restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                last_stage_changed_at = time.time()
+                target_stage_hits = 0
+                inactive_hits = 0
                 continue
         else:
             # Kiem tra moi 2 giay de dau hang nhanh sau khi da mua tuong + mua XP (acted=True)
@@ -1604,6 +1767,8 @@ def run_single_match_spin_out(
 ):
     """Chuc nang 1: Cay 1 tran hop le -> Quay Kho bau -> Out (unregister)."""
     log_fn(fmt_log(device_id, "CHẾ ĐỘ 1: Cày 1 trận -> Quay Kho báu -> Out"))
+    if has_pengu_template():
+        client.replay_skip_pengu(log_fn=log_fn)
     for attempt in range(1, 4):
         if stop_flag and stop_flag():
             return
@@ -1723,6 +1888,8 @@ def refresh_account_session_and_progress(
         ) or {}
 
     client = TFTApiClient(session_data, session_file=session_path)
+    if has_pengu_template():
+        client.replay_skip_pengu(log_fn=log_fn)
     p20 = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
     return client, p20
 
@@ -1741,6 +1908,8 @@ def run_farm_loop(
     """
     completed = 0
     api_synced = False
+    if has_pengu_template():
+        client.replay_skip_pengu(log_fn=log_fn)
     p20 = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
     if p20 is not None:
         cur, goal = p20
@@ -1763,6 +1932,8 @@ def run_farm_loop(
                 return
             prev_loop_puuid = client.puuid
             if client.refresh_from_disk() and client.puuid and client.puuid != prev_loop_puuid:
+                if has_pengu_template():
+                    client.replay_skip_pengu(log_fn=log_fn)
                 p_sw = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
                 if p_sw is not None:
                     completed = p_sw[0]
@@ -1907,6 +2078,8 @@ def run_pass_level_loop(
     log_fn=print,
 ):
     """Chuc nang 5: Cay Pass (kBattlepass) lien tuc cho den khi dat target_level (mac dinh LV 43) thi dung."""
+    if has_pengu_template():
+        client.replay_skip_pengu(log_fn=log_fn)
     bp = read_battlepass_auto(client, device_id=device_id, trigger_ui_if_missing=True)
     cur_lvl = bp["level"] if bp else 0
     if bp:

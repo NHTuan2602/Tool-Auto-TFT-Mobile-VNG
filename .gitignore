@@ -16,5 +16,8 @@ acc_trung.txt
 acc_da_lam.txt
 tool_log.txt
 *.log
+pengu_record.flag
+pengu_record_raw.jsonl
+pengu_skip_template.json
 venv/
 env/

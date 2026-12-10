@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import scrolledtext, ttk
+from tkinter import messagebox, scrolledtext, ttk
 
 import tft_api_tool as core
 
@@ -55,11 +55,15 @@ class TFTHybridApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("TFT Hybrid Tool (API + Multi-LD)")
-        self.root.geometry("940x600")
+        self.root.geometry("980x640")
         self.root.resizable(False, False)
 
         self.stop_requested = False
         self.login_mode_on = False
+        self.pengu_recording = False
+        self.banner_confirmed = False
+        self.confirmed_banner_label = ""
+        self.confirmed_banner_tuple = None
         self.worker_threads = []
         self.device_threads = {}  # device_id -> Thread
         self.mitm_procs = {}  # port -> Popen
@@ -106,7 +110,9 @@ class TFTHybridApp:
             values=["Tự động (từ khóa: chibi)"],
         )
         self.banner_combo.grid(row=1, column=1, columnspan=2, sticky=tk.W, padx=4)
+        self.banner_combo.bind("<<ComboboxSelected>>", self.on_banner_changed)
         ttk.Button(cfg, text="Tải Banner", command=self.on_load_banners, width=12).grid(row=1, column=3, sticky=tk.W, padx=4)
+        ttk.Button(cfg, text="Xác nhận Banner", command=self.on_confirm_banner, width=16).grid(row=1, column=4, sticky=tk.W, padx=4)
 
         ttk.Label(cfg, text="Chức năng:").grid(row=2, column=0, sticky=tk.W, padx=4, pady=4)
         self.mode_var = tk.StringVar(value=MODE_ONE)
@@ -127,8 +133,17 @@ class TFTHybridApp:
         self.pass_level_var = tk.StringVar(value="43")
         ttk.Entry(cfg, textvariable=self.pass_level_var, width=8).grid(row=2, column=5, sticky=tk.W, padx=4)
 
+        self.banner_status_var = tk.StringVar(value="Banner: CHƯA XÁC NHẬN")
+        self.banner_status_lbl = tk.Label(cfg, textvariable=self.banner_status_var, fg="#b45309", anchor="w")
+        self.banner_status_lbl.grid(row=3, column=0, columnspan=4, sticky=tk.W, padx=4, pady=(2, 0))
+
+        self.pengu_status_var = tk.StringVar(value="")
+        self.pengu_status_lbl = tk.Label(cfg, textvariable=self.pengu_status_var, fg="#1d4ed8", anchor="w")
+        self.pengu_status_lbl.grid(row=3, column=4, columnspan=2, sticky=tk.W, padx=4, pady=(2, 0))
+        self._refresh_pengu_status()
+
         btns = ttk.Frame(frm)
-        btns.pack(fill=tk.X, pady=(0, 8))
+        btns.pack(fill=tk.X, pady=(0, 6))
         self.start_btn = ttk.Button(btns, text="Bắt đầu", command=self.on_start, width=13)
         self.start_btn.pack(side=tk.LEFT, padx=(0, 6))
         self.stop_btn = ttk.Button(btns, text="Dừng", command=self.on_stop, width=11, state=tk.DISABLED)
@@ -143,6 +158,22 @@ class TFTHybridApp:
             width=28,
         )
         self.login_mode_btn.pack(side=tk.LEFT)
+
+        btns2 = ttk.Frame(frm)
+        btns2.pack(fill=tk.X, pady=(0, 8))
+        self.pengu_rec_btn = ttk.Button(
+            btns2,
+            text="Ghi mẫu Bỏ qua Pengu",
+            command=self.on_toggle_pengu_record,
+            width=24,
+        )
+        self.pengu_rec_btn.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            btns2,
+            text="Bỏ qua Pengu (API)",
+            command=self.on_replay_pengu_all,
+            width=20,
+        ).pack(side=tk.LEFT, padx=(0, 6))
 
         self.log_box = scrolledtext.ScrolledText(frm, height=24, state=tk.DISABLED, font=("Consolas", 9))
         self.log_box.pack(fill=tk.BOTH, expand=True)
@@ -178,6 +209,95 @@ class TFTHybridApp:
         else:
             self.log(core.fmt_log("ADB", "Chưa thấy giả lập nào đang chạy."))
 
+    def _refresh_pengu_status(self):
+        steps = core.load_pengu_template()
+        if steps:
+            self.pengu_status_var.set(f"Mẫu Pengu: Đã lưu ({len(steps)} API)")
+            self.pengu_status_lbl.configure(fg="#15803d")
+        else:
+            self.pengu_status_var.set("Mẫu Pengu: Chưa ghi")
+            self.pengu_status_lbl.configure(fg="#6b7280")
+
+    def on_banner_changed(self, _event=None):
+        self.banner_confirmed = False
+        self.confirmed_banner_label = ""
+        self.confirmed_banner_tuple = None
+        sel = self.banner_combo_var.get()
+        self.banner_status_var.set(f"Banner: CHƯA XÁC NHẬN ({sel}) -> bấm 'Xác nhận Banner'")
+        self.banner_status_lbl.configure(fg="#b45309")
+
+    def on_confirm_banner(self):
+        sel = self.banner_combo_var.get()
+        self.confirmed_banner_label = sel
+        self.confirmed_banner_tuple = self.banner_map.get(sel)
+        self.banner_confirmed = True
+        self.banner_status_var.set(f"Banner đã chốt: {sel}")
+        self.banner_status_lbl.configure(fg="#15803d")
+        self.log(core.fmt_log("KHO BÁU", f"Đã XÁC NHẬN banner quay: {sel}"))
+
+    def on_toggle_pengu_record(self):
+        if not self.pengu_recording:
+            self._ensure_mitm_for_current_devices()
+            core.start_pengu_recording()
+            self.pengu_recording = True
+            self.pengu_rec_btn.configure(text="Dừng ghi mẫu Pengu")
+            self.pengu_status_var.set("Mẫu Pengu: ĐANG GHI...")
+            self.pengu_status_lbl.configure(fg="#dc2626")
+            self.log(
+                core.fmt_log(
+                    "PENGU API",
+                    "ĐANG GHI MẪU -> bấm nút 'BỎ QUA' Hành trình Pengu trên 1 giả lập mẫu, sau đó bấm 'Dừng ghi mẫu Pengu'!",
+                )
+            )
+        else:
+            self.pengu_recording = False
+            self.pengu_rec_btn.configure(text="Ghi mẫu Bỏ qua Pengu")
+            items = core.stop_pengu_recording()
+            self._refresh_pengu_status()
+            if items:
+                self.log(core.fmt_log("PENGU API", f"Đã lưu mẫu Bỏ qua Pengu ({len(items)} API) vào pengu_skip_template.json:"))
+                for idx, it in enumerate(items, 1):
+                    self.log(core.fmt_log("PENGU API", f"  {idx}. {it['method']} [{it['host_type']}] {it['path'].split('?')[0]}"))
+            else:
+                self.log(
+                    core.fmt_log(
+                        "PENGU API",
+                        "Chưa bắt được API nào. Kiểm tra mitmdump + Proxy đang bật và đã bấm 'BỎ QUA' trên giả lập mẫu.",
+                    )
+                )
+
+    def on_replay_pengu_all(self):
+        if not core.has_pengu_template():
+            messagebox.showwarning(
+                "Chưa có mẫu Pengu",
+                "Chưa có mẫu API Bỏ qua Pengu.\nHãy bấm 'Ghi mẫu Bỏ qua Pengu', bấm 'BỎ QUA' trên 1 acc mẫu rồi bấm 'Dừng ghi mẫu Pengu' trước!",
+            )
+            return
+
+        def _run():
+            devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]
+            if not devices:
+                devices = ["emulator-5554"]
+            for dev in devices:
+                sess_path = os.path.join(APP_DIR, "sessions", f"session_{dev}.json")
+                if not os.path.exists(sess_path):
+                    sess_path = core.SESSION_FILE
+                if not os.path.exists(sess_path):
+                    self.log(core.fmt_log(dev, "Chưa có session token -> bỏ qua replay Pengu."))
+                    continue
+                try:
+                    sess = core.load_session_file(sess_path)
+                    client = core.TFTApiClient(sess, session_file=sess_path)
+                    ok = client.replay_skip_pengu(log_fn=self.log, force=True)
+                    if ok:
+                        self.log(core.fmt_log(dev, "Đã gửi API Bỏ qua Hành trình Pengu thành công!"))
+                    else:
+                        self.log(core.fmt_log(dev, "Gửi API Bỏ qua Pengu chưa thành công (kiểm tra token còn hạn)."))
+                except Exception as e:
+                    self.log(core.fmt_log(dev, f"Lỗi replay Pengu: {e}"))
+
+        threading.Thread(target=_run, daemon=True).start()
+
     def on_load_banners(self):
         def _load():
             try:
@@ -195,7 +315,8 @@ class TFTHybridApp:
                     self.banner_map[label] = b
                     names.append(label)
                 self.root.after(0, lambda: self.banner_combo.configure(values=names))
-                self.log(core.fmt_log("KHO BÁU", f"Đã tải {len(banners)} banner đang mở."))
+                self.root.after(0, self.on_banner_changed)
+                self.log(core.fmt_log("KHO BÁU", f"Đã tải {len(banners)} banner đang mở -> hãy chọn banner và bấm 'Xác nhận Banner'."))
             except Exception as e:
                 self.log(core.fmt_log("KHO BÁU", f"Lỗi tải banner: {e}"))
 
@@ -309,6 +430,15 @@ class TFTHybridApp:
         devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]
         if not devices:
             self.log(core.fmt_log("CẢNH BÁO", "Nhập ít nhất 1 thiết bị ADB."))
+            return
+
+        mode = self.mode_var.get()
+        if mode in (MODE_SPIN, MODE_ONE) and not self.banner_confirmed:
+            self.log(core.fmt_log("CẢNH BÁO", "Chưa xác nhận Banner quay! Hãy chọn Banner và bấm 'Xác nhận Banner' trước."))
+            messagebox.showwarning(
+                "Chưa xác nhận Banner",
+                "Hãy chọn đúng Banner muốn quay và bấm nút 'Xác nhận Banner' trước khi Bắt đầu!",
+            )
             return
 
         self.stop_requested = False
@@ -450,8 +580,8 @@ class TFTHybridApp:
                 )
                 session_data = {}
             client = core.TFTApiClient(session_data, session_file=session_path)
-            sel_banner = self.banner_combo_var.get()
-            explicit_banner = self.banner_map.get(sel_banner)
+            sel_banner = self.confirmed_banner_label if self.banner_confirmed else self.banner_combo_var.get()
+            explicit_banner = self.confirmed_banner_tuple if self.banner_confirmed else self.banner_map.get(sel_banner)
 
             if mode in (MODE_CHECK, MODE_SPIN):
                 if not client.ensure_fresh_token(device_id=device_id, stop_flag=lambda: self.stop_requested, log_fn=self.log):
