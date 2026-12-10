@@ -1890,6 +1890,12 @@ def load_notify_config() -> dict:
         return {}
 
 
+def save_notify_config(cfg: dict):
+    with FILE_LOCK:
+        with open(NOTIFY_CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+
+
 def send_rare_notification(
     acc_label: str,
     password: str,
@@ -1942,6 +1948,28 @@ def send_rare_notification(
                 log_fn(fmt_log("THÔNG BÁO", f"Đã gửi Email nổ hũ tới {cfg['receiver_email']}!"))
             except Exception as e:
                 log_fn(fmt_log("THÔNG BÁO", f"Lỗi gửi Email: {e}"))
+
+        tg_token = (cfg.get("telegram_bot_token") or "").strip()
+        tg_chat = str(cfg.get("telegram_chat_id") or "").strip()
+        if cfg.get("enable_telegram", True) and tg_token and tg_chat:
+            try:
+                tg_url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
+                tg_text = (
+                    f"NỔ HŨ TFT (LINH THÚ TÍM / HÀNG HIỆU)\n"
+                    f"- Acc: {acc_label}\n"
+                    f"- Pass: {password or '(không có)'}\n"
+                    f"- PUUID: {puuid}\n"
+                    f"- Banner: {banner_name or 'N/A'}\n"
+                    f"- Trúng: {items_str}\n"
+                    f"- Lúc: {ts}"
+                )
+                r_tg = requests.post(tg_url, json={"chat_id": tg_chat, "text": tg_text}, timeout=15)
+                if r_tg.status_code == 200:
+                    log_fn(fmt_log("THÔNG BÁO", f"Đã gửi Telegram tới chat_id={tg_chat}!"))
+                else:
+                    log_fn(fmt_log("THÔNG BÁO", f"Lỗi gửi Telegram (HTTP {r_tg.status_code}): {r_tg.text[:160]}"))
+            except Exception as e:
+                log_fn(fmt_log("THÔNG BÁO", f"Lỗi gửi Telegram: {e}"))
 
         hook = (cfg.get("webhook_url") or "").strip()
         if hook.startswith("http"):

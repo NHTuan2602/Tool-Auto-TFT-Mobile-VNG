@@ -202,9 +202,15 @@ class TFTHybridApp:
         self.notify_rare_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             btns2,
-            text="Thông báo nổ hũ (Tím/Hàng hiệu)",
+            text="TB nổ hũ (Tím/Hàng hiệu)",
             variable=self.notify_rare_var,
             command=self._on_toggle_notify,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            btns2,
+            text="Cài đặt Tele/TB",
+            command=self.on_open_notify_settings,
+            width=15,
         ).pack(side=tk.LEFT)
 
         self.log_box = scrolledtext.ScrolledText(frm, height=24, state=tk.DISABLED, font=("Consolas", 9))
@@ -358,6 +364,75 @@ class TFTHybridApp:
         core.NOTIFY_ENABLED = bool(self.notify_rare_var.get())
         st = "BẬT" if core.NOTIFY_ENABLED else "TẮT"
         self.log(core.fmt_log("THÔNG BÁO", f"Thông báo trúng Linh thú tím / Hàng hiệu (bỏ qua Huy chương): {st}"))
+
+    def on_open_notify_settings(self):
+        cfg = core.load_notify_config()
+        win = tk.Toplevel(self.root)
+        win.title("Cài đặt Thông báo (Telegram / Email)")
+        win.resizable(False, False)
+
+        f = ttk.Frame(win, padding=10)
+        f.pack(fill=tk.BOTH, expand=True)
+
+        en_tg = tk.BooleanVar(value=bool(cfg.get("enable_telegram", True)))
+        tg_tok = tk.StringVar(value=cfg.get("telegram_bot_token", ""))
+        tg_cid = tk.StringVar(value=str(cfg.get("telegram_chat_id", "")))
+        en_em = tk.BooleanVar(value=bool(cfg.get("enable_email", False)))
+        s_em = tk.StringVar(value=cfg.get("sender_email", ""))
+        s_pw = tk.StringVar(value=cfg.get("sender_pass", ""))
+        r_em = tk.StringVar(value=cfg.get("receiver_email", ""))
+        hook = tk.StringVar(value=cfg.get("webhook_url", ""))
+
+        ttk.Checkbutton(f, text="Bật gửi Telegram", variable=en_tg).grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, 4))
+        ttk.Label(f, text="Telegram Bot Token (@BotFather):").grid(row=1, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(f, textvariable=tg_tok, width=44).grid(row=1, column=1, padx=6, pady=3)
+        ttk.Label(f, text="Telegram Chat ID (@userinfobot):").grid(row=2, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(f, textvariable=tg_cid, width=44).grid(row=2, column=1, padx=6, pady=3)
+
+        ttk.Separator(f, orient=tk.HORIZONTAL).grid(row=3, column=0, columnspan=2, sticky="ew", pady=8)
+        ttk.Checkbutton(f, text="Bật gửi Gmail", variable=en_em).grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(0, 4))
+        ttk.Label(f, text="Gmail gửi:").grid(row=5, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(f, textvariable=s_em, width=44).grid(row=5, column=1, padx=6, pady=3)
+        ttk.Label(f, text="App Password Gmail:").grid(row=6, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(f, textvariable=s_pw, width=44, show="*").grid(row=6, column=1, padx=6, pady=3)
+        ttk.Label(f, text="Gmail nhận:").grid(row=7, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(f, textvariable=r_em, width=44).grid(row=7, column=1, padx=6, pady=3)
+        ttk.Label(f, text="Webhook URL (tùy chọn):").grid(row=8, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(f, textvariable=hook, width=44).grid(row=8, column=1, padx=6, pady=3)
+
+        def _collect():
+            return {
+                "enable_telegram": bool(en_tg.get()),
+                "telegram_bot_token": tg_tok.get().strip(),
+                "telegram_chat_id": tg_cid.get().strip(),
+                "enable_email": bool(en_em.get()),
+                "sender_email": s_em.get().strip(),
+                "sender_pass": s_pw.get().strip(),
+                "receiver_email": r_em.get().strip(),
+                "webhook_url": hook.get().strip(),
+            }
+
+        def _save():
+            core.save_notify_config(_collect())
+            self.log(core.fmt_log("THÔNG BÁO", "Đã lưu cấu hình Telegram / Email vào notify_config.json!"))
+            win.destroy()
+
+        def _test():
+            core.save_notify_config(_collect())
+            core.send_rare_notification(
+                "test_acc",
+                "test_pass",
+                "00000000-test",
+                "TEST Banner",
+                ["Chibi Test (Hàng Hiệu)"],
+                log_fn=self.log,
+            )
+
+        bf = ttk.Frame(f)
+        bf.grid(row=9, column=0, columnspan=2, pady=(10, 0))
+        ttk.Button(bf, text="Lưu cấu hình", command=_save, width=16).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bf, text="Gửi Test Tele/TB", command=_test, width=18).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bf, text="Đóng", command=win.destroy, width=10).pack(side=tk.LEFT, padx=4)
 
     def on_login_now(self):
         devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]
