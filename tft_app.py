@@ -69,7 +69,10 @@ class TFTHybridApp:
         self.device_threads = {}  # device_id -> Thread
         self.mitm_procs = {}  # port -> Popen
         self.mitm_sessions = {}  # port -> session_path
+        self.device_port_map = {}  # device_id -> (port, sess_path)
+        self.mitm_lock = threading.Lock()
         self.banner_map = {}
+        core.register_proxy_ensure_callback(self._ensure_mitm_for_device)
 
         self._build_ui()
         self._check_environment()
@@ -644,63 +647,99 @@ class TFTHybridApp:
             self._start_mitm_for_devices(devices)
             self.log(core.fmt_log("ĐĂNG NHẬP", "Đã BẬT LẠI Proxy + Cert + mitmdump để lấy token."))
 
+    def _spawn_mitm_port(self, dev: str, port: int, sess_path: str, force_restart: bool = False) -> bool:
+        if not (self.auto_mitm_var.get() and os.path.exists(SNIFFER_SCRIPT)):
+            return self._is_port_open(port)
+        exe = MITMDUMP_EXE
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        with self.mitm_lock:
+            existing = self.mitm_procs.get(port)
+            if not force_restart and existing and existing.poll() is None and self.mitm_sessions.get(port) == sess_path and self._is_port_open(port):
+                return True
+            if existing and existing.poll() is None:
+                try:
+                    existing.terminate()
+                    existing.wait(timeout=3)
+                except Exception:
+                    try:
+                        existing.kill()
+                    except Exception:
+                        pass
+                self.mitm_procs.pop(port, None)
+                time.sleep(0.4)
+            elif not force_restart and self._is_port_open(port):
+                self.log(core.fmt_log("MITM", f"Cổng {port} đang mở sẵn -> dùng chung cho {dev}"))
+                return True
+
+            env = os.environ.copy()
+            env["TFT_SESSION_FILE"] = sess_path
+            try:
+                proc = subprocess.Popen(
+                    [
+                        exe,
+                        "-q",
+                        "-p",
+                        str(port),
+                        "--allow-hosts",
+                        r"(lol|pp)\.sgp\.pvp\.net",
+                        "-s",
+                        SNIFFER_SCRIPT,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    creationflags=creationflags,
+                )
+                self.mitm_procs[port] = proc
+                self.mitm_sessions[port] = sess_path
+                for _ in range(12):
+                    if self._is_port_open(port):
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.25)
+                if self._is_port_open(port):
+                    self.log(core.fmt_log("MITM", f"Đã bật port {port} -> {dev} ({os.path.basename(sess_path)})"))
+                    return True
+                self.log(core.fmt_log("MITM", f"Cảnh báo: port {port} cho {dev} chưa lắng nghe sau khi bật!"))
+                return False
+            except Exception as e:
+                self.log(core.fmt_log("MITM", f"Lỗi mở port {port}: {e}"))
+                return False
+
+    def _ensure_mitm_for_device(self, device_id: str, force_restart: bool = False) -> bool:
+        info = self.device_port_map.get(device_id)
+        if not info:
+            return False
+        port, sess_path = info
+        return self._spawn_mitm_port(device_id, port, sess_path, force_restart=force_restart)
+
     def _start_mitm_for_devices(self, devices: list[str]) -> dict[str, tuple[int, str]]:
         mapping = {}
-        exe = MITMDUMP_EXE
         lan_ip = get_lan_ip()
-        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
         for idx, dev in enumerate(devices):
             port = 8080 + idx
             sess_path = os.path.join(APP_DIR, "sessions", f"session_{dev}.json")
-            mapping[dev] = (port, sess_path)
-
-            if self.auto_mitm_var.get() and os.path.exists(SNIFFER_SCRIPT):
-                existing = self.mitm_procs.get(port)
-                if existing and existing.poll() is None and self.mitm_sessions.get(port) == sess_path:
-                    pass
-                elif existing and existing.poll() is None:
-                    existing.terminate()
-                    existing = None
-                elif self._is_port_open(port):
-                    if port == 8080 and os.path.exists(core.SESSION_FILE):
-                        mapping[dev] = (port, core.SESSION_FILE)
-                    self.log(core.fmt_log("MITM", f"Cổng {port} đang mở sẵn -> dùng chung cho {dev}"))
-                    existing = True
-                else:
-                    existing = None
-
-                if not existing:
-                    env = os.environ.copy()
-                    env["TFT_SESSION_FILE"] = sess_path
-                    try:
-                        proc = subprocess.Popen(
-                            [
-                                exe,
-                                "-q",
-                                "-p",
-                                str(port),
-                                "--allow-hosts",
-                                r"(lol|pp)\.sgp\.pvp\.net",
-                                "-s",
-                                SNIFFER_SCRIPT,
-                            ],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            env=env,
-                            creationflags=creationflags,
-                        )
-                        self.mitm_procs[port] = proc
-                        self.mitm_sessions[port] = sess_path
-                        self.log(core.fmt_log("MITM", f"Đã bật port {port} -> {dev} ({os.path.basename(sess_path)})"))
-                        time.sleep(1.0)
-                    except Exception as e:
-                        self.log(core.fmt_log("MITM", f"Lỗi mở port {port}: {e}"))
-
-            core.ensure_system_ca_cert(dev, log_fn=self.log)
+            core.clear_proxy_direct_cooldown(dev)
             proxy_addr = f"{lan_ip}:{port}"
             core.register_device_proxy(dev, proxy_addr)
-            core.set_device_proxy(dev, proxy_addr)
+            mapping[dev] = (port, sess_path)
+            self.device_port_map[dev] = (port, sess_path)
+
+            mitm_ok = True
+            if self.auto_mitm_var.get() and os.path.exists(SNIFFER_SCRIPT):
+                existing = self.mitm_procs.get(port)
+                if (existing is None or existing.poll() is not None) and self._is_port_open(port):
+                    if port == 8080 and os.path.exists(core.SESSION_FILE):
+                        mapping[dev] = (port, core.SESSION_FILE)
+                        self.device_port_map[dev] = (port, core.SESSION_FILE)
+                    self.log(core.fmt_log("MITM", f"Cổng {port} đang mở sẵn -> dùng chung cho {dev}"))
+                else:
+                    mitm_ok = self._spawn_mitm_port(dev, port, sess_path, force_restart=False)
+
+            core.ensure_system_ca_cert(dev, log_fn=self.log)
+            core.set_device_proxy(dev, proxy_addr if mitm_ok else ":0")
         return mapping
 
     def _stop_all_mitm(self):

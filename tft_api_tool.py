@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import smtplib
+import socket
 import struct
 import subprocess
 import sys
@@ -165,10 +166,49 @@ ADB_EXEC = get_adb_exec()
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 FILE_LOCK = threading.RLock()
 DEVICE_PROXY_MAP: dict[str, str] = {}
+PROXY_DIRECT_UNTIL: dict[str, float] = {}
+PROXY_ENSURE_CALLBACK = None
 RECOVERING_DEVICES: set[str] = set()
 CERT_CHECKED_DEVICES: set[str] = set()
 DEVICE_LOGIN_LOCKS: dict[str, threading.Lock] = {}
 DEVICE_LOGIN_LOCKS_GUARD = threading.Lock()
+
+
+def register_proxy_ensure_callback(cb):
+    global PROXY_ENSURE_CALLBACK
+    PROXY_ENSURE_CALLBACK = cb
+
+
+def clear_proxy_direct_cooldown(device_id: str | None = None):
+    if device_id is None:
+        PROXY_DIRECT_UNTIL.clear()
+    else:
+        PROXY_DIRECT_UNTIL.pop(device_id, None)
+
+
+def is_proxy_direct_cooldown(device_id: str) -> bool:
+    until = PROXY_DIRECT_UNTIL.get(device_id, 0.0)
+    if until and time.time() < until:
+        return True
+    PROXY_DIRECT_UNTIL.pop(device_id, None)
+    return False
+
+
+def is_proxy_reachable(proxy_addr: str, timeout: float = 0.6) -> bool:
+    if not proxy_addr or proxy_addr in (":0", "null", "None"):
+        return False
+    try:
+        host, port_s = proxy_addr.rsplit(":", 1)
+        port = int(port_s)
+    except Exception:
+        return False
+    for target_host in ("127.0.0.1", host):
+        try:
+            with socket.create_connection((target_host, port), timeout=timeout):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _get_device_login_lock(device_id: str) -> threading.Lock:
@@ -268,9 +308,9 @@ def _prepare_mitm_android_cert() -> tuple[str, str] | tuple[None, None]:
     return None, None
 
 
-def ensure_system_ca_cert(device_id: str, log_fn=print):
-    """Ensure local mitmproxy System CA cert (<hash>.0) is bind-mounted on Android 14 LDPlayer."""
-    if device_id in CERT_CHECKED_DEVICES:
+def ensure_system_ca_cert(device_id: str, log_fn=print, force: bool = False):
+    """Ensure local mitmproxy System CA cert (<hash>.0) is bind-mounted in pid 1 + zygote/zygote64 on Android 14 LDPlayer."""
+    if not force and device_id in CERT_CHECKED_DEVICES:
         return
     disable_anr_dialog(device_id)
     cert_local, cert_name = _prepare_mitm_android_cert()
@@ -278,39 +318,6 @@ def ensure_system_ca_cert(device_id: str, log_fn=print):
         CERT_CHECKED_DEVICES.add(device_id)
         return
     try:
-        chk = subprocess.run(
-            [ADB_EXEC, "-s", device_id, "shell", "ls", f"/apex/com.android.conscrypt/cacerts/{cert_name}"],
-            capture_output=True,
-            text=True,
-            creationflags=NO_WINDOW,
-            timeout=10,
-        )
-        if chk.returncode == 0 and cert_name in chk.stdout:
-            CERT_CHECKED_DEVICES.add(device_id)
-            return
-
-        log_fn(fmt_log("CERT", f"Đang tự cài chứng chỉ mitmproxy ({cert_name}) vào {device_id}..."))
-        subprocess.run(
-            [ADB_EXEC, "-s", device_id, "push", cert_local, f"/data/local/tmp/{cert_name}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=NO_WINDOW,
-            timeout=15,
-        )
-        setup_cmd = (
-            "su -c 'setenforce 0; rm -rf /data/local/tmp/cacerts && mkdir -p /data/local/tmp/cacerts "
-            "&& cp -a /apex/com.android.conscrypt/cacerts/. /data/local/tmp/cacerts/ "
-            f"&& cp /data/local/tmp/{cert_name} /data/local/tmp/cacerts/ "
-            "&& chmod 644 /data/local/tmp/cacerts/* && chown root:root /data/local/tmp/cacerts/* "
-            "&& chcon u:object_r:system_file:s0 /data/local/tmp/cacerts /data/local/tmp/cacerts/*'"
-        )
-        subprocess.run(
-            [ADB_EXEC, "-s", device_id, "shell", setup_cmd],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=NO_WINDOW,
-            timeout=15,
-        )
         pids_res = subprocess.run(
             [ADB_EXEC, "-s", device_id, "shell", "pidof", "zygote", "zygote64"],
             capture_output=True,
@@ -319,7 +326,61 @@ def ensure_system_ca_cert(device_id: str, log_fn=print):
             timeout=10,
         )
         pids = ["1"] + [p for p in pids_res.stdout.strip().split() if p.isdigit()]
+
+        missing_pids = []
         for p in pids:
+            chk = subprocess.run(
+                [
+                    ADB_EXEC, "-s", device_id, "shell",
+                    f"su -c 'nsenter --mount=/proc/{p}/ns/mnt -- ls /apex/com.android.conscrypt/cacerts/{cert_name}'",
+                ],
+                capture_output=True,
+                text=True,
+                creationflags=NO_WINDOW,
+                timeout=10,
+            )
+            if chk.returncode != 0 or cert_name not in chk.stdout:
+                missing_pids.append(p)
+
+        if not missing_pids and not force:
+            CERT_CHECKED_DEVICES.add(device_id)
+            return
+
+        if missing_pids:
+            log_fn(fmt_log("CERT", f"Đang tự cài chứng chỉ mitmproxy ({cert_name}) vào {device_id} (pids={','.join(missing_pids)})..."))
+        else:
+            log_fn(fmt_log("CERT", f"Đang làm mới file chứng chỉ mitmproxy ({cert_name}) trên {device_id}..."))
+
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "push", cert_local, f"/data/local/tmp/{cert_name}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=15,
+        )
+        if missing_pids:
+            setup_cmd = (
+                "su -c 'setenforce 0; mkdir -p /data/local/tmp/cacerts "
+                "&& cp -a /apex/com.android.conscrypt/cacerts/. /data/local/tmp/cacerts/ "
+                f"&& cp /data/local/tmp/{cert_name} /data/local/tmp/cacerts/ "
+                "&& chmod 644 /data/local/tmp/cacerts/* && chown root:root /data/local/tmp/cacerts/* "
+                "&& chcon u:object_r:system_file:s0 /data/local/tmp/cacerts /data/local/tmp/cacerts/*'"
+            )
+        else:
+            setup_cmd = (
+                "su -c 'setenforce 0; mkdir -p /data/local/tmp/cacerts "
+                f"&& cp /data/local/tmp/{cert_name} /data/local/tmp/cacerts/ "
+                f"&& chmod 644 /data/local/tmp/cacerts/{cert_name} && chown root:root /data/local/tmp/cacerts/{cert_name} "
+                f"&& chcon u:object_r:system_file:s0 /data/local/tmp/cacerts/{cert_name}'"
+            )
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", setup_cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=15,
+        )
+        for p in missing_pids:
             for target in ("/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"):
                 subprocess.run(
                     [
@@ -332,7 +393,8 @@ def ensure_system_ca_cert(device_id: str, log_fn=print):
                     timeout=10,
                 )
         CERT_CHECKED_DEVICES.add(device_id)
-        log_fn(fmt_log("CERT", f"Đã mount xong chứng chỉ vào {device_id}!"))
+        if missing_pids:
+            log_fn(fmt_log("CERT", f"Đã mount xong chứng chỉ vào {device_id}!"))
     except Exception as e:
         log_fn(fmt_log("CERT", f"Lỗi mount chứng chỉ {device_id}: {e}"))
 
@@ -954,13 +1016,12 @@ def login_account(
             time.sleep(2.0)
     finally:
         dev_lock.release()
-        if saved_proxy:
+        if not logged_in and saved_proxy and not is_proxy_direct_cooldown(device_id):
             ensure_system_ca_cert(device_id, log_fn=log_fn)
             set_device_proxy(device_id, saved_proxy)
 
     if logged_in and saved_proxy and not (stop_flag and stop_flag()):
-        log_fn(fmt_log(device_id, "[LOGIN] Bật lại Proxy & khởi động lại TFT 1 lần để mitmdump bắt token acc mới..."))
-        restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn, allow_login_recovery=False)
+        _restart_with_proxy_or_fallback(device_id, saved_proxy, stop_flag=stop_flag, log_fn=log_fn)
     return logged_in
 
 
@@ -1137,7 +1198,9 @@ def dismiss_known_popup(device_id: str, screen, log_fn=print, stop_flag=None) ->
                         log_fn=log_fn,
                     )
                     return tpl
-                log_fn(fmt_log(device_id, "Đang ở Chế độ Đăng nhập -> bấm KẾT NỐI LẠI..."))
+                cur_px = get_device_proxy(device_id)
+                mode_lbl = f"Proxy BẬT ({cur_px})" if cur_px else "Chế độ Đăng nhập (Proxy TẮT)"
+                log_fn(fmt_log(device_id, f"Đang khởi động lại [{mode_lbl}] -> bấm KẾT NỐI LẠI..."))
                 adb_tap(device_id, *pos)
                 return tpl
             adb_tap(device_id, *pos)
@@ -1215,18 +1278,31 @@ def recover_login_error_with_login_mode(
                 pass
 
             wait_start = time.time()
+            anr_hits = 0
             while time.time() - wait_start < wait_sec:
                 if stop_flag and stop_flag():
                     return False
                 sc = adb_screencap(device_id)
                 if is_at_lobby(sc) or read_round_stage(sc) is not None:
                     recovered = True
-                    log_fn(fmt_log(device_id, "Đã vào sảnh/trận bằng Chế độ Đăng nhập -> tự BẬT LẠI Proxy & Cert!"))
+                    log_fn(fmt_log(device_id, "Đã vào sảnh/trận bằng Chế độ Đăng nhập (Proxy TẮT)!"))
                     break
+                if dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
+                    anr_hits = 0
+                    time.sleep(2.0)
+                    continue
                 popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
                 if popup:
+                    if popup == "nut_doi_anr.png":
+                        anr_hits += 1
+                        if anr_hits >= 5:
+                            log_fn(fmt_log(device_id, "ANR lặp 5 lần khi khôi phục -> chuyển sang reset game ngay!"))
+                            break
+                    else:
+                        anr_hits = 0
                     time.sleep(3.0 if popup == "tich.png" else 2.0)
                     continue
+                anr_hits = 0
                 time.sleep(2.5)
 
             if recovered:
@@ -1241,18 +1317,109 @@ def recover_login_error_with_login_mode(
                 )
     finally:
         RECOVERING_DEVICES.discard(device_id)
-        ensure_system_ca_cert(device_id, log_fn=log_fn)
-        if saved_proxy:
+        if not recovered and saved_proxy and not is_proxy_direct_cooldown(device_id):
+            ensure_system_ca_cert(device_id, log_fn=log_fn)
             set_device_proxy(device_id, saved_proxy)
-            if not recovered:
-                log_fn(fmt_log(device_id, f"Đã bật lại Proxy {saved_proxy} sau khi kết thúc thử khôi phục đăng nhập."))
+            log_fn(fmt_log(device_id, f"Đã bật lại Proxy {saved_proxy} sau khi kết thúc thử khôi phục đăng nhập."))
 
     # TFT chi doc http_proxy luc khoi dong process: sau khi dang nhap xong o che do ':0',
-    # can khoi dong lai TFT 1 lan voi Proxy DANG BAT de mitmdump bat duoc token moi.
+    # thu khoi dong lai TFT voi Proxy DANG BAT de mitmdump bat token moi.
+    # Neu bat Proxy ma bi KET NOI LAI -> tu restart mitmdump + remount Cert thu lai 1 lan;
+    # neu van KET NOI LAI -> tu tat Proxy (':0') chay truc tiep 20 phut de KHONG BAO GIO treo vong lap!
     if recovered and saved_proxy and not (stop_flag and stop_flag()):
-        log_fn(fmt_log(device_id, "Khởi động lại TFT 1 lần với Proxy ĐANG BẬT để bắt token mới..."))
-        restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn, allow_login_recovery=False)
+        if is_proxy_direct_cooldown(device_id):
+            log_fn(fmt_log(device_id, "[PROXY] Đang trong chế độ chạy trực tiếp (':0') -> giữ nguyên trong sảnh, không bật lại Proxy gây lỗi!"))
+        else:
+            _restart_with_proxy_or_fallback(device_id, saved_proxy, stop_flag=stop_flag, log_fn=log_fn)
     return recovered
+
+
+def _restart_with_proxy_or_fallback(
+    device_id: str,
+    saved_proxy: str,
+    stop_flag=None,
+    log_fn=print,
+) -> bool:
+    """Khoi dong lai TFT voi Proxy DANG BAT de bat token moi.
+    - Kiem tra mitmdump + remount Cert vao zygote/zygote64 truoc khi mo game.
+    - Neu bi KET NOI LAI (toi da 2 lan, ~30s) -> tu restart mitmdump + remount Cert va thu lai 1 lan.
+    - Neu van KET NOI LAI -> tu tat Proxy (':0') + cooldown 20 phut + mo lai game truc tiep vao sanh!
+    Tra True neu vao sanh voi Proxy BAT thanh cong, False neu da chuyen sang chay truc tiep (':0').
+    """
+    if stop_flag and stop_flag():
+        return False
+
+    if PROXY_ENSURE_CALLBACK is not None:
+        try:
+            PROXY_ENSURE_CALLBACK(device_id, force_restart=False)
+        except Exception:
+            pass
+
+    if is_proxy_reachable(saved_proxy):
+        ensure_system_ca_cert(device_id, log_fn=log_fn, force=True)
+        set_device_proxy(device_id, saved_proxy)
+        log_fn(fmt_log(device_id, f"Khởi động lại TFT 1 lần với Proxy ĐANG BẬT ({saved_proxy}) để bắt token mới..."))
+        if restart_tft_game(
+            device_id,
+            stop_flag=stop_flag,
+            log_fn=log_fn,
+            allow_login_recovery=False,
+            use_proxy=True,
+            max_reconnect_hits=2,
+        ):
+            return True
+
+        if stop_flag and stop_flag():
+            return False
+
+        # Tu sua 1 lan: khoi dong lai mitmdump + cai lai Cert vao zygote/zygote64 roi thu lai 1 lan duy nhat
+        log_fn(
+            fmt_log(
+                device_id,
+                "[PROXY] Out ra bật Proxy bị lỗi KẾT NỐI LẠI -> tự bật lại mitmdump + cài lại Cert và thử lại 1 lần...",
+            )
+        )
+        if PROXY_ENSURE_CALLBACK is not None:
+            try:
+                PROXY_ENSURE_CALLBACK(device_id, force_restart=True)
+            except Exception:
+                pass
+        ensure_system_ca_cert(device_id, log_fn=log_fn, force=True)
+        if is_proxy_reachable(saved_proxy):
+            set_device_proxy(device_id, saved_proxy)
+            if restart_tft_game(
+                device_id,
+                stop_flag=stop_flag,
+                log_fn=log_fn,
+                allow_login_recovery=False,
+                use_proxy=True,
+                max_reconnect_hits=2,
+            ):
+                return True
+    else:
+        log_fn(fmt_log(device_id, f"[PROXY] Cổng Proxy {saved_proxy} không phản hồi -> chuyển sang chạy trực tiếp (':0')!"))
+
+    if stop_flag and stop_flag():
+        return False
+
+    # Fallback an toan: KHONG lap vo tan -> tat Proxy (':0'), dat cooldown 20 phut va vao sanh truc tiep
+    PROXY_DIRECT_UNTIL[device_id] = time.time() + 1200
+    set_device_proxy(device_id, ":0")
+    log_fn(
+        fmt_log(
+            device_id,
+            "[PROXY] Bật Proxy vẫn lỗi KẾT NỐI LẠI -> tự TẮT Proxy (':0') chạy trực tiếp 20 phút để vào sảnh cày tiếp không bị treo!",
+        )
+    )
+    restart_tft_game(
+        device_id,
+        stop_flag=stop_flag,
+        log_fn=log_fn,
+        allow_login_recovery=False,
+        use_proxy=False,
+        max_reconnect_hits=4,
+    )
+    return False
 
 
 def is_at_lobby(screen) -> bool:
@@ -1264,18 +1431,40 @@ def is_at_lobby(screen) -> bool:
     return False
 
 
-def restart_tft_game(device_id: str, stop_flag=None, log_fn=print, allow_login_recovery: bool = True):
+def restart_tft_game(
+    device_id: str,
+    stop_flag=None,
+    log_fn=print,
+    allow_login_recovery: bool = True,
+    use_proxy: bool = True,
+    max_reconnect_hits: int = 3,
+) -> bool:
     pkg = "com.riotgames.league.teamfighttacticsvn"
     act = f"{pkg}/com.epicgames.unreal.SplashActivity"
     saved_proxy = DEVICE_PROXY_MAP.get(device_id) or get_device_proxy(device_id)
     if saved_proxy:
         DEVICE_PROXY_MAP[device_id] = saved_proxy
-        set_device_proxy(device_id, saved_proxy)
-    log_fn(fmt_log(device_id, "Đang reset lại game TFT (giữ Proxy & Cert để bắt token mới)..."))
-    ensure_system_ca_cert(device_id, log_fn=log_fn)
-    if not allow_login_recovery:
-        RECOVERING_DEVICES.add(device_id)
-    try:
+
+    effective_proxy = use_proxy and bool(saved_proxy) and not is_proxy_direct_cooldown(device_id)
+    if effective_proxy:
+        if PROXY_ENSURE_CALLBACK is not None:
+            try:
+                PROXY_ENSURE_CALLBACK(device_id, force_restart=False)
+            except Exception:
+                pass
+        if is_proxy_reachable(saved_proxy):
+            ensure_system_ca_cert(device_id, log_fn=log_fn, force=not allow_login_recovery)
+            set_device_proxy(device_id, saved_proxy)
+            log_fn(fmt_log(device_id, "Đang reset lại game TFT (giữ Proxy & Cert để bắt token mới)..."))
+        else:
+            effective_proxy = False
+            set_device_proxy(device_id, ":0")
+            log_fn(fmt_log(device_id, f"Cổng Proxy {saved_proxy} chưa mở -> reset TFT ở chế độ trực tiếp (':0')..."))
+    else:
+        set_device_proxy(device_id, ":0")
+        log_fn(fmt_log(device_id, "Đang reset lại game TFT (chạy trực tiếp không Proxy ':0')..."))
+
+    def _launch_tft():
         try:
             subprocess.run(
                 [ADB_EXEC, "-s", device_id, "shell", "am", "force-stop", pkg],
@@ -1297,27 +1486,64 @@ def restart_tft_game(device_id: str, stop_flag=None, log_fn=print, allow_login_r
             )
         except Exception:
             pass
+
+    if not allow_login_recovery:
+        RECOVERING_DEVICES.add(device_id)
+    try:
+        _launch_tft()
         wait_start = time.time()
-        max_wait = 420
+        max_wait = 180 if (not allow_login_recovery and effective_proxy) else 420
+        reconnect_hits = 0
+        anr_hits = 0
+        anr_restarts = 0
         while time.time() - wait_start < max_wait:
             if stop_flag and stop_flag():
-                return
+                return False
             sc = adb_screencap(device_id)
+            if dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
+                anr_hits = 0
+                time.sleep(2.0)
+                continue
             popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
             if popup:
                 if popup == "tich.png":
                     # Dang tai ban cap nhat -> gia han them thoi gian cho toi da 480s
                     max_wait = min(max_wait + 60, 480)
+                    anr_hits = 0
                     time.sleep(4.0)
-                elif popup == "nut_ket_noi_lai.png" and allow_login_recovery:
-                    return
+                elif popup == "nut_ket_noi_lai.png":
+                    anr_hits = 0
+                    if allow_login_recovery:
+                        return True
+                    reconnect_hits += 1
+                    if reconnect_hits >= max_reconnect_hits:
+                        log_fn(
+                            fmt_log(
+                                device_id,
+                                f"Gặp KẾT NỐI LẠI {reconnect_hits}/{max_reconnect_hits} lần khi khởi động TFT -> dừng chờ để xử lý ngay!",
+                            )
+                        )
+                        return False
+                    time.sleep(10.0)
+                elif popup == "nut_doi_anr.png":
+                    anr_hits += 1
+                    if anr_hits >= 5 and anr_restarts < 2:
+                        anr_restarts += 1
+                        anr_hits = 0
+                        log_fn(fmt_log(device_id, f"ANR lặp 5 lần khi khởi động TFT -> ép mở lại game (lần {anr_restarts}/2)!"))
+                        _launch_tft()
+                        continue
+                    time.sleep(2.5)
                 else:
+                    anr_hits = 0
                     time.sleep(2.0)
                 continue
+            anr_hits = 0
             if is_at_lobby(sc) or read_round_stage(sc) is not None:
                 log_fn(fmt_log(device_id, "Game đã khởi động lại xong."))
-                return
+                return True
             time.sleep(2.5)
+        return False
     finally:
         if not allow_login_recovery:
             RECOVERING_DEVICES.discard(device_id)
