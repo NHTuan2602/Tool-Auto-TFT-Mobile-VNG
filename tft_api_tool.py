@@ -540,57 +540,113 @@ def skip_tutorial_ui(device_id: str, client: "TFTApiClient | None" = None, log_f
     adb_tap(device_id, *pos_ok)
 
 
+def check_and_skip_tutorial_if_nhay_tran(device_id: str, client: "TFTApiClient | None" = None, log_fn=print) -> bool:
+    """Kiem tra xem tran hien tai (VD treo o 1-2) co phai tran Huong dan Pengu khong bang cach mo Cai dat
+    va tim nut nhay_tran.png. Neu co -> bam NHAY TRAN + tich.png (+ API DELETE GSM) va tra True.
+    Neu khong phai (tran Dau Thuong that) -> dong bang Cai dat va tra False.
+    """
+    log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Vòng 1-2 đứng yên -> mở Cài đặt kiểm tra nút NHẢY TRẬN..."))
+    pos_cfg = None
+    for _ in range(3):
+        sc = adb_screencap(device_id)
+        if sc is None:
+            time.sleep(0.5)
+            continue
+        if find_template(sc, "nhay_tran.png", threshold=0.72):
+            break
+        pos_cfg = find_template(sc, "nut_cai_dat.png", threshold=0.74)
+        if pos_cfg:
+            adb_tap(device_id, *pos_cfg)
+            time.sleep(1.3)
+            break
+        adb_tap(device_id, *POS_CLOSE_SHOP)
+        time.sleep(0.6)
+    else:
+        adb_tap(device_id, *POS_SETTINGS)
+        time.sleep(1.3)
+
+    sc_set = adb_screencap(device_id)
+    pos_nt = find_template(sc_set, "nhay_tran.png", threshold=0.72)
+    if pos_nt:
+        log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Xác nhận đúng trận Hướng dẫn Pengu -> bấm NHẢY TRẬN + tích ✓!"))
+        if client is not None:
+            try:
+                client.leave_active_game()
+            except Exception:
+                pass
+        adb_tap(device_id, *pos_nt)
+        for _ in range(4):
+            time.sleep(1.1)
+            sc_cf = adb_screencap(device_id)
+            p_ok = find_template(sc_cf, "tich.png", threshold=0.72)
+            if p_ok:
+                adb_tap(device_id, *p_ok)
+                return True
+        adb_tap(device_id, *POS_CONFIRM_SURRENDER)
+        return True
+
+    log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Không thấy nút NHẢY TRẬN (là trận thường) -> đóng Cài đặt tiếp tục trận."))
+    adb_tap(device_id, 1082, 130)
+    time.sleep(0.6)
+    return False
+
+
 def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> str | None:
     """Tu dong thoat Hanh trinh Pengu bang UI: pengu_tiep_tuc -> pengu_skip_icon -> pengu_bo_qua -> tich -> xpengumoitao."""
     if screen is None:
         return None
-    pos_x = find_template(screen, "xpengumoitao.png", threshold=0.80)
+    pos_x = find_template(screen, "xpengumoitao.png", threshold=0.76)
     if pos_x:
         log_fn(fmt_log(device_id, "[PENGU] Bấm dấu X (xpengumoitao.png) tắt popup để hiện sảnh..."))
         adb_tap(device_id, *pos_x)
         time.sleep(1.5)
         return "xpengumoitao"
 
-    pos_bq = find_template(screen, "pengu_bo_qua.png", threshold=0.76) or find_template(screen, "nut_bo_qua.png", threshold=0.78)
-    if pos_bq:
-        log_fn(fmt_log(device_id, "[PENGU] Bấm BỎ QUA -> chờ dấu tích ✓..."))
-        adb_tap(device_id, *pos_bq)
-        time.sleep(1.4)
-        sc2 = adb_screencap(device_id)
-        pos_ok = find_template(sc2, "tich.png", threshold=0.75) or POS_CONFIRM_PENGU_SKIP
-        adb_tap(device_id, *pos_ok)
-        time.sleep(1.8)
-        sc3 = adb_screencap(device_id)
-        pos_x2 = find_template(sc3, "xpengumoitao.png", threshold=0.78)
-        if pos_x2:
-            log_fn(fmt_log(device_id, "[PENGU] Tắt popup sau skip bằng xpengumoitao.png..."))
-            adb_tap(device_id, *pos_x2)
-            time.sleep(1.5)
-        return "pengu_bo_qua"
+    def _finish_bo_qua_and_close():
+        for _ in range(4):
+            time.sleep(1.2)
+            sc_t = adb_screencap(device_id)
+            pos_ok = find_template(sc_t, "tich.png", threshold=0.72)
+            if pos_ok:
+                log_fn(fmt_log(device_id, "[PENGU] Bấm dấu tích ✓ xác nhận bỏ qua Pengu..."))
+                adb_tap(device_id, *pos_ok)
+                break
+        else:
+            adb_tap(device_id, *POS_CONFIRM_PENGU_SKIP)
 
-    pos_skip = find_template(screen, "pengu_skip_icon.png", threshold=0.76)
-    if pos_skip:
-        log_fn(fmt_log(device_id, "[PENGU] Phát hiện màn hình Hành trình Pengu -> bấm icon Bỏ qua (⏭)..."))
-        adb_tap(device_id, *pos_skip)
-        time.sleep(1.5)
-        sc2 = adb_screencap(device_id)
-        pos_bq2 = find_template(sc2, "pengu_bo_qua.png", threshold=0.76) or find_template(sc2, "nut_bo_qua.png", threshold=0.78)
-        if pos_bq2:
-            adb_tap(device_id, *pos_bq2)
-            time.sleep(1.4)
-            sc3 = adb_screencap(device_id)
-            pos_ok = find_template(sc3, "tich.png", threshold=0.75) or POS_CONFIRM_PENGU_SKIP
-            adb_tap(device_id, *pos_ok)
-            time.sleep(1.8)
-            sc4 = adb_screencap(device_id)
-            pos_x2 = find_template(sc4, "xpengumoitao.png", threshold=0.78)
+        for _ in range(4):
+            time.sleep(1.3)
+            sc_x = adb_screencap(device_id)
+            pos_x2 = find_template(sc_x, "xpengumoitao.png", threshold=0.74)
             if pos_x2:
                 log_fn(fmt_log(device_id, "[PENGU] Tắt popup sau skip bằng xpengumoitao.png..."))
                 adb_tap(device_id, *pos_x2)
                 time.sleep(1.5)
+                break
+
+    pos_bq = find_template(screen, "pengu_bo_qua.png", threshold=0.74) or find_template(screen, "nut_bo_qua.png", threshold=0.84)
+    if pos_bq:
+        log_fn(fmt_log(device_id, "[PENGU] Bấm BỎ QUA -> chờ dấu tích ✓..."))
+        adb_tap(device_id, *pos_bq)
+        _finish_bo_qua_and_close()
+        return "pengu_bo_qua"
+
+    pos_skip = find_template(screen, "pengu_skip_icon.png", threshold=0.74)
+    if pos_skip:
+        log_fn(fmt_log(device_id, "[PENGU] Phát hiện màn hình Hành trình Pengu -> bấm icon Bỏ qua (⏭)..."))
+        adb_tap(device_id, *pos_skip)
+        for _ in range(4):
+            time.sleep(1.2)
+            sc2 = adb_screencap(device_id)
+            pos_bq2 = find_template(sc2, "pengu_bo_qua.png", threshold=0.72) or find_template(sc2, "nut_bo_qua.png", threshold=0.82)
+            if pos_bq2:
+                log_fn(fmt_log(device_id, "[PENGU] Hiện bảng BỎ QUA -> bấm BỎ QUA..."))
+                adb_tap(device_id, *pos_bq2)
+                _finish_bo_qua_and_close()
+                break
         return "pengu_skip_icon"
 
-    pos_tt = find_template(screen, "pengu_tiep_tuc.png", threshold=0.76)
+    pos_tt = find_template(screen, "pengu_tiep_tuc.png", threshold=0.74)
     if pos_tt:
         log_fn(fmt_log(device_id, "[PENGU] Bấm TIẾP TỤC..."))
         adb_tap(device_id, *pos_tt)
@@ -2158,6 +2214,7 @@ def play_match_until_gg(
     ocr_popup_hits = 0
     last_gg_try = 0.0
     restarted_once = False
+    tutorial_checked_12 = False
     match_start = time.time()
 
     while True:
@@ -2252,6 +2309,15 @@ def play_match_until_gg(
                 last_stage_changed_at = time.time()
                 continue
 
+            # Neu vong 1-2 dung yen qua 35s (chua qua 1-3) -> mo Cai dat kiem tra nut NHAY TRAN (Huong dan Pengu)
+            if last_stage == (1, 2) and not tutorial_checked_12 and (time.time() - last_stage_changed_at > 35):
+                tutorial_checked_12 = True
+                if check_and_skip_tutorial_if_nhay_tran(device_id, client=client, log_fn=log_fn):
+                    log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Đã nhảy trận hướng dẫn Pengu -> thoát về sảnh (không tính trận)!"))
+                    completed_valid = False
+                    time.sleep(4)
+                    break
+
             # Neu man hinh LD bi treo mai 1 vong (VD 1-4 hay 2-1) qua 5 phut -> reset game vao lai tran
             if last_stage is not None and (time.time() - last_stage_changed_at > 300):
                 log_fn(
@@ -2285,6 +2351,9 @@ def play_match_until_gg(
         if stop_flag and stop_flag():
             return False
         sc = adb_screencap(device_id)
+        if dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
+            time.sleep(2)
+            continue
         if dismiss_known_popup(device_id, sc, log_fn=log_fn):
             time.sleep(2)
             continue
