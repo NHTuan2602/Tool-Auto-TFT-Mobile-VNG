@@ -144,9 +144,8 @@ POPUP_TEMPLATES = (
     ("pengu_tiep_tuc.png", 0.78),
     ("nut_tiep_tuc.png", 0.80),
     ("popup_nhan_qua.png", 0.80),
-    ("xpengumoitao.png", 0.80),
-    ("pengu_bo_qua.png", 0.78),
-    ("nut_bo_qua.png", 0.80),
+    ("xpengumoitao.png", 0.70),
+    ("pengu_bo_qua.png", 0.76),
 )
 
 READY_START_TEMPLATES = ("nut_bat_dau.png", "nut_san_sang.png")
@@ -162,7 +161,7 @@ def get_adb_exec() -> str:
 
 ADB_EXEC = get_adb_exec()
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-FILE_LOCK = threading.Lock()
+FILE_LOCK = threading.RLock()
 DEVICE_PROXY_MAP: dict[str, str] = {}
 RECOVERING_DEVICES: set[str] = set()
 CERT_CHECKED_DEVICES: set[str] = set()
@@ -595,7 +594,7 @@ def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> st
     """Tu dong thoat Hanh trinh Pengu bang UI: pengu_tiep_tuc -> pengu_skip_icon -> pengu_bo_qua -> tich -> xpengumoitao."""
     if screen is None:
         return None
-    pos_x = find_template(screen, "xpengumoitao.png", threshold=0.76)
+    pos_x = find_template(screen, "xpengumoitao.png", threshold=0.70)
     if pos_x:
         log_fn(fmt_log(device_id, "[PENGU] Bấm dấu X (xpengumoitao.png) tắt popup để hiện sảnh..."))
         adb_tap(device_id, *pos_x)
@@ -603,9 +602,15 @@ def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> st
         return "xpengumoitao"
 
     def _finish_bo_qua_and_close():
-        for _ in range(4):
+        for _ in range(5):
             time.sleep(1.2)
             sc_t = adb_screencap(device_id)
+            pos_x_now = find_template(sc_t, "xpengumoitao.png", threshold=0.70)
+            if pos_x_now:
+                log_fn(fmt_log(device_id, "[PENGU] Bấm xpengumoitao.png tắt popup để hiện sảnh..."))
+                adb_tap(device_id, *pos_x_now)
+                time.sleep(1.5)
+                return
             pos_ok = find_template(sc_t, "tich.png", threshold=0.72)
             if pos_ok:
                 log_fn(fmt_log(device_id, "[PENGU] Bấm dấu tích ✓ xác nhận bỏ qua Pengu..."))
@@ -614,19 +619,19 @@ def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> st
         else:
             adb_tap(device_id, *POS_CONFIRM_PENGU_SKIP)
 
-        for _ in range(4):
+        for _ in range(7):
             time.sleep(1.3)
             sc_x = adb_screencap(device_id)
-            pos_x2 = find_template(sc_x, "xpengumoitao.png", threshold=0.74)
+            pos_x2 = find_template(sc_x, "xpengumoitao.png", threshold=0.70)
             if pos_x2:
-                log_fn(fmt_log(device_id, "[PENGU] Tắt popup sau skip bằng xpengumoitao.png..."))
+                log_fn(fmt_log(device_id, "[PENGU] Tắt popup sau skip bằng xpengumoitao.png để hiện sảnh..."))
                 adb_tap(device_id, *pos_x2)
                 time.sleep(1.5)
                 break
 
-    pos_bq = find_template(screen, "pengu_bo_qua.png", threshold=0.74) or find_template(screen, "nut_bo_qua.png", threshold=0.84)
+    pos_bq = find_template(screen, "pengu_bo_qua.png", threshold=0.75)
     if pos_bq:
-        log_fn(fmt_log(device_id, "[PENGU] Bấm BỎ QUA -> chờ dấu tích ✓..."))
+        log_fn(fmt_log(device_id, "[PENGU] Bấm BỎ QUA -> chờ xác nhận..."))
         adb_tap(device_id, *pos_bq)
         _finish_bo_qua_and_close()
         return "pengu_bo_qua"
@@ -635,10 +640,10 @@ def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> st
     if pos_skip:
         log_fn(fmt_log(device_id, "[PENGU] Phát hiện màn hình Hành trình Pengu -> bấm icon Bỏ qua (⏭)..."))
         adb_tap(device_id, *pos_skip)
-        for _ in range(4):
+        for _ in range(5):
             time.sleep(1.2)
             sc2 = adb_screencap(device_id)
-            pos_bq2 = find_template(sc2, "pengu_bo_qua.png", threshold=0.72) or find_template(sc2, "nut_bo_qua.png", threshold=0.82)
+            pos_bq2 = find_template(sc2, "pengu_bo_qua.png", threshold=0.72)
             if pos_bq2:
                 log_fn(fmt_log(device_id, "[PENGU] Hiện bảng BỎ QUA -> bấm BỎ QUA..."))
                 adb_tap(device_id, *pos_bq2)
@@ -756,16 +761,17 @@ def login_account(
                 time.sleep(5.0)
                 continue
 
-            if dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
+            if not is_at_login_screen(sc) and dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
                 time.sleep(2.0)
                 continue
 
-            popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
-            if popup:
-                if popup == "nut_ket_noi_lai.png":
-                    start_t = time.time()
-                time.sleep(1.5)
-                continue
+            if not is_at_login_screen(sc):
+                popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
+                if popup:
+                    if popup == "nut_ket_noi_lai.png":
+                        start_t = time.time()
+                    time.sleep(1.5)
+                    continue
 
             if is_at_lobby(sc):
                 log_fn(fmt_log(device_id, f"[LOGIN] {username} đã vào sảnh thành công (đã qua huấn luyện/Pengu)!"))
@@ -799,7 +805,7 @@ def login_account(
                 and find_template(sc, "input_password.png", threshold=0.72) is None
             )
             if pos_arrow and ((typed_user and typed_pass) or fields_already_filled):
-                if submit_clicks == 0 or (time.time() - submitted_at >= 5.0 and submit_clicks < 4):
+                if submit_clicks == 0 or (time.time() - submitted_at >= 10.0 and submit_clicks < 2):
                     adb_tap(device_id, *pos_arrow)
                     submitted_at = time.time()
                     submit_clicks += 1
@@ -2070,7 +2076,9 @@ def log_results(
         if vip_hits:
             with open(FILE_WIN, "a", encoding="utf-8") as f:
                 f.write(f"{acc_prefix} | {', '.join(vip_hits)} | {ts}\n")
-            log_fn(fmt_log("TRÚNG HIẾM", f"Đã lưu vào acc_trung.txt: {u_name or puuid[:8]} -> {', '.join(vip_hits)}"))
+
+    if vip_hits:
+        log_fn(fmt_log("TRÚNG HIẾM", f"Đã lưu vào acc_trung.txt: {u_name or puuid[:8]} -> {', '.join(vip_hits)}"))
 
     if hiem_hits:
         send_rare_notification(
