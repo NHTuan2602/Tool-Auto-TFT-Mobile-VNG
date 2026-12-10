@@ -122,6 +122,7 @@ POPUP_TEMPLATES = (
     ("pengu_tiep_tuc.png", 0.78),
     ("nut_tiep_tuc.png", 0.80),
     ("popup_nhan_qua.png", 0.80),
+    ("xpengumoitao.png", 0.80),
     ("pengu_bo_qua.png", 0.78),
     ("nut_bo_qua.png", 0.80),
 )
@@ -518,9 +519,16 @@ def skip_tutorial_ui(device_id: str, client: "TFTApiClient | None" = None, log_f
 
 
 def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> str | None:
-    """Tu dong thoat Hanh trinh Pengu bang UI: pengu_tiep_tuc -> pengu_skip_icon -> pengu_bo_qua -> tich."""
+    """Tu dong thoat Hanh trinh Pengu bang UI: pengu_tiep_tuc -> pengu_skip_icon -> pengu_bo_qua -> tich -> xpengumoitao."""
     if screen is None:
         return None
+    pos_x = find_template(screen, "xpengumoitao.png", threshold=0.80)
+    if pos_x:
+        log_fn(fmt_log(device_id, "[PENGU] Bấm dấu X (xpengumoitao.png) tắt popup để hiện sảnh..."))
+        adb_tap(device_id, *pos_x)
+        time.sleep(1.5)
+        return "xpengumoitao"
+
     pos_bq = find_template(screen, "pengu_bo_qua.png", threshold=0.76) or find_template(screen, "nut_bo_qua.png", threshold=0.78)
     if pos_bq:
         log_fn(fmt_log(device_id, "[PENGU] Bấm BỎ QUA -> chờ dấu tích ✓..."))
@@ -529,7 +537,13 @@ def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> st
         sc2 = adb_screencap(device_id)
         pos_ok = find_template(sc2, "tich.png", threshold=0.75) or POS_CONFIRM_PENGU_SKIP
         adb_tap(device_id, *pos_ok)
-        time.sleep(1.5)
+        time.sleep(1.8)
+        sc3 = adb_screencap(device_id)
+        pos_x2 = find_template(sc3, "xpengumoitao.png", threshold=0.78)
+        if pos_x2:
+            log_fn(fmt_log(device_id, "[PENGU] Tắt popup sau skip bằng xpengumoitao.png..."))
+            adb_tap(device_id, *pos_x2)
+            time.sleep(1.5)
         return "pengu_bo_qua"
 
     pos_skip = find_template(screen, "pengu_skip_icon.png", threshold=0.76)
@@ -545,7 +559,13 @@ def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> st
             sc3 = adb_screencap(device_id)
             pos_ok = find_template(sc3, "tich.png", threshold=0.75) or POS_CONFIRM_PENGU_SKIP
             adb_tap(device_id, *pos_ok)
-            time.sleep(1.5)
+            time.sleep(1.8)
+            sc4 = adb_screencap(device_id)
+            pos_x2 = find_template(sc4, "xpengumoitao.png", threshold=0.78)
+            if pos_x2:
+                log_fn(fmt_log(device_id, "[PENGU] Tắt popup sau skip bằng xpengumoitao.png..."))
+                adb_tap(device_id, *pos_x2)
+                time.sleep(1.5)
         return "pengu_skip_icon"
 
     pos_tt = find_template(screen, "pengu_tiep_tuc.png", threshold=0.76)
