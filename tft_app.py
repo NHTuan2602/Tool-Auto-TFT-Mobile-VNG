@@ -116,7 +116,7 @@ class TFTHybridApp:
         ttk.Button(cfg, text="Xác nhận Banner", command=self.on_confirm_banner, width=16).grid(row=1, column=4, sticky=tk.W, padx=4)
 
         self.auto_login_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(cfg, text="Tự đổi acc (20 trận -> Đăng xuất/Nhập)", variable=self.auto_login_var).grid(
+        ttk.Checkbutton(cfg, text="Tự đổi acc (Xong CĐ1/CĐ2 -> Đăng xuất/Nhập)", variable=self.auto_login_var).grid(
             row=1, column=5, sticky=tk.W, padx=4
         )
 
@@ -144,7 +144,7 @@ class TFTHybridApp:
         ttk.Entry(cfg, textvariable=self.accounts_file_var, width=36).grid(row=3, column=1, columnspan=2, sticky=tk.W, padx=4)
         ttk.Button(cfg, text="Chọn file...", command=self.on_browse_accounts_file, width=12).grid(row=3, column=3, sticky=tk.W, padx=4)
         ttk.Button(cfg, text="Mở file acc", command=self.on_open_accounts_file, width=16).grid(row=3, column=4, sticky=tk.W, padx=4)
-        ttk.Label(cfg, text="Lưu xong: acc_hoan_thanh_20.txt", foreground="#4b5563").grid(row=3, column=5, sticky=tk.W, padx=4)
+        ttk.Label(cfg, text="Lưu: acc_mode1_hoan_thanh / acc_hoan_thanh_20.txt", foreground="#4b5563").grid(row=3, column=5, sticky=tk.W, padx=4)
 
         self.banner_status_var = tk.StringVar(value="Banner: CHƯA XÁC NHẬN")
         self.banner_status_lbl = tk.Label(cfg, textvariable=self.banner_status_var, fg="#b45309", anchor="w")
@@ -767,15 +767,16 @@ class TFTHybridApp:
 
     def _run_worker(self, device_id: str, session_path: str):
         try:
+            mode = self.mode_var.get()
             acc_file = self.accounts_file_var.get().strip() or core.FILE_ACCOUNTS
+            done_file = core.FILE_DONE_1 if mode == MODE_ONE else core.FILE_DONE_20
             logged_acc = core.auto_fill_login_if_needed(
                 device_id,
                 accounts_file=acc_file,
-                done_file=core.FILE_DONE_20,
+                done_file=done_file,
                 stop_flag=lambda: self.stop_requested,
                 log_fn=self.log,
             )
-            mode = self.mode_var.get()
             need_api_now = mode in (MODE_CHECK, MODE_SPIN)
             session_data = core.wait_for_session_file(
                 session_path,
@@ -818,6 +819,10 @@ class TFTHybridApp:
                     client,
                     device_id=device_id,
                     explicit_banner=explicit_banner,
+                    auto_switch_acc=self.auto_login_var.get(),
+                    accounts_file=acc_file,
+                    done_file=core.FILE_DONE_1,
+                    current_account=logged_acc,
                     stop_flag=lambda: self.stop_requested,
                     log_fn=self.log,
                 )

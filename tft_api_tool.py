@@ -30,6 +30,7 @@ PENGU_RECORD_RAW = os.path.join(CURRENT_DIR, "pengu_record_raw.jsonl")
 PENGU_TEMPLATE_FILE = os.path.join(CURRENT_DIR, "pengu_skip_template.json")
 PENGU_SKIPPED_PUUIDS: set[str] = set()
 FILE_ACCOUNTS = os.path.join(CURRENT_DIR, "danh_sach_acc_web.txt")
+FILE_DONE_1 = os.path.join(CURRENT_DIR, "acc_mode1_hoan_thanh.txt")
 FILE_DONE_20 = os.path.join(CURRENT_DIR, "acc_hoan_thanh_20.txt")
 FILE_WIN = os.path.join(CURRENT_DIR, "acc_trung.txt")
 FILE_LOG = os.path.join(CURRENT_DIR, "acc_da_lam.txt")
@@ -118,8 +119,10 @@ POPUP_TEMPLATES = (
     ("nut_ok_opengl.png", 0.80),
     ("nut_ket_noi_lai.png", 0.80),
     ("tich.png", 0.78),
+    ("pengu_tiep_tuc.png", 0.78),
     ("nut_tiep_tuc.png", 0.80),
     ("popup_nhan_qua.png", 0.80),
+    ("pengu_bo_qua.png", 0.78),
     ("nut_bo_qua.png", 0.80),
 )
 
@@ -393,22 +396,180 @@ def save_completed_20_account(
     log_fn(fmt_log("LƯU ACC", f"Đã lưu acc xong {completed}/{max_matches} vào {os.path.basename(done_file)}: {u_label}"))
 
 
+def save_completed_mode1_account(
+    username: str,
+    password: str,
+    puuid: str,
+    banner_name: str,
+    rewards: list[dict],
+    done_file: str = FILE_DONE_1,
+    log_fn=print,
+):
+    ts = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
+    u_label = username or (puuid[:12] if puuid else "unknown")
+    items = [f"{r['name']} x{r['delta']}" for r in rewards if classify_reward(r["name"]) != "SKIP"]
+    summary = ", ".join(items) or "Chỉ ra Pha Lê / Không có vật phẩm"
+    with FILE_LOCK:
+        with open(done_file, "a", encoding="utf-8") as f:
+            f.write(f"{u_label} | {password} | {puuid} | {banner_name} | {summary} | {ts}\n")
+    log_fn(fmt_log("LƯU CĐ1", f"Đã lưu vào {os.path.basename(done_file)}: {u_label} -> {summary}"))
+
+
+def find_login_submit_arrow(screen) -> tuple[int, int] | None:
+    """Tim nut mui ten do/cam dang nhap Riot (ho tro multi-scale template + nhan dien mau do/cam HSV)."""
+    if screen is None or screen.size == 0:
+        return None
+    tpl_path = os.path.join(IMG_PATH, "nut_mui_ten.png")
+    if os.path.exists(tpl_path):
+        tpl = cv2.imread(tpl_path)
+        if tpl is not None:
+            for sc_f in (1.0, 0.75, 0.60, 0.50, 0.40):
+                th = max(12, int(tpl.shape[0] * sc_f))
+                tw = max(12, int(tpl.shape[1] * sc_f))
+                if screen.shape[0] < th or screen.shape[1] < tw:
+                    continue
+                resized = tpl if sc_f == 1.0 else cv2.resize(tpl, (tw, th), interpolation=cv2.INTER_AREA)
+                res = cv2.matchTemplate(screen, resized, cv2.TM_CCOEFF_NORMED)
+                _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                if max_val >= 0.72:
+                    return (max_loc[0] + tw // 2, max_loc[1] + th // 2)
+
+    try:
+        h, w = screen.shape[:2]
+        y_start = int(h * 0.38)
+        roi = screen[y_start:int(h * 0.96), int(w * 0.12):int(w * 0.88)]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        m1 = cv2.inRange(hsv, (0, 120, 135), (20, 255, 255))
+        m2 = cv2.inRange(hsv, (165, 120, 135), (180, 255, 255))
+        mask = cv2.bitwise_or(m1, m2)
+        kernel = np.ones((5, 5), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best = None
+        best_area = 0
+        for c in cnts:
+            x, y, bw, bh = cv2.boundingRect(c)
+            if bw < 36 or bh < 36 or bw > 180 or bh > 180:
+                continue
+            ratio = bw / float(bh)
+            if not (0.72 <= ratio <= 1.38):
+                continue
+            area = cv2.contourArea(c)
+            if area / float(bw * bh) < 0.62:
+                continue
+            pad_x, pad_y = max(2, bw // 5), max(2, bh // 5)
+            inner = hsv[y + pad_y:y + bh - pad_y, x + pad_x:x + bw - pad_x]
+            if inner.size == 0:
+                continue
+            white_px = cv2.countNonZero(cv2.inRange(inner, (0, 0, 195), (180, 55, 255)))
+            if white_px / float(inner.shape[0] * inner.shape[1]) < 0.03:
+                continue
+            if area > best_area:
+                best_area = area
+                best = (int(w * 0.12) + x + bw // 2, y_start + y + bh // 2)
+        return best
+    except Exception:
+        return None
+
+
+def skip_tutorial_ui(device_id: str, client: "TFTApiClient | None" = None, log_fn=print):
+    """Bo qua tran Huan luyen acc moi: Dong cua hang -> Cai dat -> NHAY TRAN -> Dau tich (tich.png)."""
+    if client is not None:
+        try:
+            if client.leave_active_game():
+                log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Đã gửi API DELETE GSM thoát trận huấn luyện!"))
+        except Exception:
+            pass
+
+    log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Đóng cửa hàng -> Cài đặt -> Nhảy trận -> Tích ✓..."))
+    pos_cfg = None
+    for _ in range(3):
+        sc = adb_screencap(device_id)
+        if sc is None:
+            time.sleep(0.5)
+            continue
+        pos_tich = find_template(sc, "tich.png", threshold=0.75)
+        if pos_tich:
+            adb_tap(device_id, *pos_tich)
+            return
+        pos_nt = find_template(sc, "nhay_tran.png", threshold=0.75)
+        if pos_nt:
+            adb_tap(device_id, *pos_nt)
+            time.sleep(1.2)
+            sc_cf = adb_screencap(device_id)
+            p_ok = find_template(sc_cf, "tich.png", threshold=0.75) or POS_CONFIRM_SURRENDER
+            adb_tap(device_id, *p_ok)
+            return
+        pos_cfg = find_template(sc, "nut_cai_dat.png", threshold=0.75)
+        if pos_cfg:
+            break
+        adb_tap(device_id, *POS_CLOSE_SHOP)
+        time.sleep(0.6)
+
+    adb_tap(device_id, *(pos_cfg or POS_SETTINGS))
+    time.sleep(1.2)
+    sc_set = adb_screencap(device_id)
+    pos_nt = find_template(sc_set, "nhay_tran.png", threshold=0.75) or POS_SURRENDER
+    adb_tap(device_id, *pos_nt)
+    time.sleep(1.2)
+    sc_cf = adb_screencap(device_id)
+    pos_ok = find_template(sc_cf, "tich.png", threshold=0.75) or POS_CONFIRM_SURRENDER
+    adb_tap(device_id, *pos_ok)
+
+
+def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> str | None:
+    """Tu dong thoat Hanh trinh Pengu bang UI: pengu_tiep_tuc -> pengu_skip_icon -> pengu_bo_qua -> tich."""
+    if screen is None:
+        return None
+    pos_bq = find_template(screen, "pengu_bo_qua.png", threshold=0.76) or find_template(screen, "nut_bo_qua.png", threshold=0.78)
+    if pos_bq:
+        log_fn(fmt_log(device_id, "[PENGU] Bấm BỎ QUA -> chờ dấu tích ✓..."))
+        adb_tap(device_id, *pos_bq)
+        time.sleep(1.4)
+        sc2 = adb_screencap(device_id)
+        pos_ok = find_template(sc2, "tich.png", threshold=0.75) or POS_CONFIRM_PENGU_SKIP
+        adb_tap(device_id, *pos_ok)
+        time.sleep(1.5)
+        return "pengu_bo_qua"
+
+    pos_skip = find_template(screen, "pengu_skip_icon.png", threshold=0.76)
+    if pos_skip:
+        log_fn(fmt_log(device_id, "[PENGU] Phát hiện màn hình Hành trình Pengu -> bấm icon Bỏ qua (⏭)..."))
+        adb_tap(device_id, *pos_skip)
+        time.sleep(1.5)
+        sc2 = adb_screencap(device_id)
+        pos_bq2 = find_template(sc2, "pengu_bo_qua.png", threshold=0.76) or find_template(sc2, "nut_bo_qua.png", threshold=0.78)
+        if pos_bq2:
+            adb_tap(device_id, *pos_bq2)
+            time.sleep(1.4)
+            sc3 = adb_screencap(device_id)
+            pos_ok = find_template(sc3, "tich.png", threshold=0.75) or POS_CONFIRM_PENGU_SKIP
+            adb_tap(device_id, *pos_ok)
+            time.sleep(1.5)
+        return "pengu_skip_icon"
+
+    pos_tt = find_template(screen, "pengu_tiep_tuc.png", threshold=0.76)
+    if pos_tt:
+        log_fn(fmt_log(device_id, "[PENGU] Bấm TIẾP TỤC..."))
+        adb_tap(device_id, *pos_tt)
+        time.sleep(1.5)
+        return "pengu_tiep_tuc"
+
+    return None
+
+
 def logout_current_account(device_id: str, stop_flag=None, log_fn=print) -> bool:
-    """Dang xuat acc hien tai bang nut Cai dat -> Dang xuat (ve man hinh Login)."""
-    log_fn(fmt_log(device_id, "[ĐỔI ACC] Đang đăng xuất tài khoản hiện tại..."))
+    """Dang xuat acc hien tai bang nut caidatsanh.png -> nut_dang_xuat.png (ve man hinh Login)."""
+    log_fn(fmt_log(device_id, "[ĐỔI ACC] Đang đăng xuất tài khoản hiện tại (caidatsanh -> Đăng xuất)..."))
     start_t = time.time()
-    while time.time() - start_t < 90:
+    while time.time() - start_t < 100:
         if stop_flag and stop_flag():
             return False
         sc = adb_screencap(device_id)
         if sc is None:
             time.sleep(1.5)
             continue
-        if (
-            find_template(sc, "nut_login_main.png")
-            or find_template(sc, "input_username.png")
-            or find_template(sc, "input_password.png")
-        ):
+        if is_at_login_screen(sc):
             log_fn(fmt_log(device_id, "[ĐỔI ACC] Đã đăng xuất về màn hình Đăng nhập!"))
             return True
 
@@ -417,15 +578,22 @@ def logout_current_account(device_id: str, stop_flag=None, log_fn=print) -> bool
             time.sleep(1.5)
             continue
 
-        pos_out = find_template(sc, "nut_dang_xuat.png", threshold=0.78)
+        pos_out = find_template(sc, "nut_dang_xuat.png", threshold=0.75)
         if pos_out:
             adb_tap(device_id, *pos_out)
-            time.sleep(1.0)
-            adb_tap(device_id, *pos_out)
+            time.sleep(1.2)
+            sc2 = adb_screencap(device_id)
+            p_tich = find_template(sc2, "tich.png", threshold=0.75)
+            if p_tich:
+                adb_tap(device_id, *p_tich)
+            else:
+                p_out2 = find_template(sc2, "nut_dang_xuat.png", threshold=0.75)
+                if p_out2:
+                    adb_tap(device_id, *p_out2)
             time.sleep(3.0)
             continue
 
-        pos_set = find_template(sc, "nut_cai_dat.png", threshold=0.78)
+        pos_set = find_template(sc, "caidatsanh.png", threshold=0.75) or find_template(sc, "nut_cai_dat.png", threshold=0.75)
         if pos_set:
             adb_tap(device_id, *pos_set)
             time.sleep(2.0)
@@ -439,7 +607,7 @@ def logout_current_account(device_id: str, stop_flag=None, log_fn=print) -> bool
         ensure_tft_foreground(device_id)
         time.sleep(2.0)
 
-    log_fn(fmt_log(device_id, "[ĐỔI ACC] Chưa thấy nút Đăng xuất sau 90s -> thử reset game."))
+    log_fn(fmt_log(device_id, "[ĐỔI ACC] Chưa thấy nút Đăng xuất sau 100s -> thử reset game."))
     restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
     return False
 
@@ -451,28 +619,47 @@ def login_account(
     stop_flag=None,
     log_fn=print,
 ) -> bool:
-    """Dang nhap 1 acc cu the (tam tat Proxy ':0' de tranh loi TLS login), tu bo qua Huan luyen (Nhay tran)
-    va Hanh trinh Pengu, sau do bat lai Proxy + restart 1 lan de mitmdump bat token moi.
+    """Dang nhap 1 acc cu the (tam tat Proxy ':0' de tranh loi TLS login):
+    - Khong chuyen qua lai 2 o input; dien xong la auto bam nut mui ten do ngay.
+    - Cho lau (420s) de acc moi tai/load xong tran luyen tap ma khong reset lien tuc.
+    - Tu bo qua Huan luyen (Nhay tran -> tich.png) va Hanh trinh Pengu (1/2/3/tich.png).
+    - Sau khi vao sanh sach se: bat lai Proxy + restart 1 lan de mitmdump bat token moi.
     """
     saved_proxy = DEVICE_PROXY_MAP.get(device_id) or get_device_proxy(device_id)
     if saved_proxy:
         DEVICE_PROXY_MAP[device_id] = saved_proxy
         set_device_proxy(device_id, ":0")
 
-    log_fn(fmt_log(device_id, f"[LOGIN] Bắt đầu đăng nhập acc: {username} (tắt Proxy tạm)..."))
+    log_fn(fmt_log(device_id, f"[LOGIN] Bắt đầu đăng nhập acc: {username} (tắt Proxy tạm, chờ tối đa 7 phút cho acc mới)..."))
     typed_user = False
     typed_pass = False
-    submitted = False
+    submitted_at = 0.0
+    submit_clicks = 0
     logged_in = False
     start_t = time.time()
 
     try:
-        while time.time() - start_t < 240:
+        while time.time() - start_t < 420:
             if stop_flag and stop_flag():
                 return False
             sc = adb_screencap(device_id)
             if sc is None:
                 time.sleep(1.5)
+                continue
+
+            if find_template(sc, "bao_loi_login.png"):
+                log_fn(fmt_log(device_id, f"[LOGIN] Acc {username} báo lỗi đăng nhập!"))
+                return False
+
+            stage_now = read_round_stage(sc)
+            if (stage_now is not None and stage_now <= (1, 3)) or find_template(sc, "nhay_tran.png", threshold=0.75):
+                log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Phát hiện trận luyện tập acc mới -> Cài đặt -> Nhảy trận -> ✓!"))
+                skip_tutorial_ui(device_id, client=None, log_fn=log_fn)
+                time.sleep(5.0)
+                continue
+
+            if dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
+                time.sleep(2.0)
                 continue
 
             popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
@@ -482,68 +669,86 @@ def login_account(
                 time.sleep(1.5)
                 continue
 
-            if find_template(sc, "bao_loi_login.png"):
-                log_fn(fmt_log(device_id, f"[LOGIN] Acc {username} báo lỗi đăng nhập!"))
-                return False
-
-            stage_now = read_round_stage(sc)
-            if stage_now is not None and stage_now <= (1, 3):
-                log_fn(fmt_log(device_id, f"[HUẤN LUYỆN] Phát hiện trận huấn luyện ({stage_now[0]}-{stage_now[1]}) -> Cài đặt -> Nhảy trận!"))
-                trigger_surrender(device_id, log_fn=log_fn)
-                time.sleep(4.0)
-                continue
-
             if is_at_lobby(sc):
-                pos_bq = find_template(sc, "nut_bo_qua.png", threshold=0.78)
-                if pos_bq:
-                    adb_tap(device_id, *pos_bq)
-                    time.sleep(1.5)
-                    adb_tap(device_id, *POS_CONFIRM_PENGU_SKIP)
-                    time.sleep(2.0)
-                    continue
-                log_fn(fmt_log(device_id, f"[LOGIN] {username} đã vào sảnh thành công!"))
+                log_fn(fmt_log(device_id, f"[LOGIN] {username} đã vào sảnh thành công (đã qua huấn luyện/Pengu)!"))
                 logged_in = True
                 break
 
+            handled_onboarding = False
             for tpl in ("popup_tan_thu.png", "nut_chap_nhan.png", "checkbox_terms.png", "nut_checkbox.png"):
                 pos = find_template(sc, tpl, threshold=0.80)
                 if pos:
                     adb_tap(device_id, *pos)
                     time.sleep(1.5)
+                    handled_onboarding = True
                     break
-            else:
-                pos_btn = find_template(sc, "nut_login_main.png", threshold=0.72)
-                if pos_btn:
-                    adb_tap(device_id, *pos_btn)
-                    typed_user = False
-                    typed_pass = False
-                    submitted = False
-                    time.sleep(2.0)
+            if handled_onboarding:
+                continue
+
+            pos_btn = find_template(sc, "nut_login_main.png", threshold=0.72)
+            if pos_btn:
+                adb_tap(device_id, *pos_btn)
+                typed_user = False
+                typed_pass = False
+                submitted_at = 0.0
+                submit_clicks = 0
+                time.sleep(2.0)
+                continue
+
+            pos_arrow = find_login_submit_arrow(sc)
+            fields_already_filled = (
+                find_template(sc, "input_username.png", threshold=0.72) is None
+                and find_template(sc, "input_password.png", threshold=0.72) is None
+            )
+            if pos_arrow and ((typed_user and typed_pass) or fields_already_filled):
+                if submit_clicks == 0 or (time.time() - submitted_at >= 5.0 and submit_clicks < 4):
+                    adb_tap(device_id, *pos_arrow)
+                    submitted_at = time.time()
+                    submit_clicks += 1
+                    log_fn(
+                        fmt_log(
+                            device_id,
+                            f"[LOGIN] Đã bấm nút mũi tên đỏ (lần {submit_clicks}) cho {username} -> đang chờ vào game/huấn luyện...",
+                        )
+                    )
+                    time.sleep(3.5)
                     continue
 
+            if not (typed_user and typed_pass):
                 pos_u = find_template(sc, "input_username.png", threshold=0.72)
                 if pos_u and not typed_user:
                     adb_tap(device_id, *pos_u)
-                    time.sleep(0.3)
+                    time.sleep(0.35)
                     adb_input_text(device_id, username)
                     typed_user = True
-                    time.sleep(0.4)
+                    time.sleep(0.45)
 
                 pos_p = find_template(sc, "input_password.png", threshold=0.72)
                 if pos_p and not typed_pass:
                     adb_tap(device_id, *pos_p)
-                    time.sleep(0.3)
+                    time.sleep(0.35)
                     adb_input_text(device_id, password)
                     typed_pass = True
-                    time.sleep(0.4)
+                    time.sleep(0.55)
 
-                pos_next = find_template(sc, "nut_mui_ten.png", threshold=0.75)
-                if pos_next and typed_user and typed_pass and not submitted:
-                    adb_tap(device_id, *pos_next)
-                    submitted = True
-                    log_fn(fmt_log(device_id, f"[LOGIN] Đã điền {username} & bấm mũi tên đỏ (nếu hiện Captcha, giải tay trên giả lập)..."))
-                    time.sleep(3.5)
-                    continue
+                if typed_user and typed_pass:
+                    if pos_u:
+                        adb_tap(device_id, max(40, pos_u[0] - 80), max(30, pos_u[1] - 60))
+                        time.sleep(0.6)
+                    sc2 = adb_screencap(device_id)
+                    pos_arrow2 = find_login_submit_arrow(sc2)
+                    if pos_arrow2:
+                        adb_tap(device_id, *pos_arrow2)
+                        submitted_at = time.time()
+                        submit_clicks = 1
+                        log_fn(
+                            fmt_log(
+                                device_id,
+                                f"[LOGIN] Đã điền {username} & bấm nút mũi tên đỏ -> đang chờ vào game/huấn luyện...",
+                            )
+                        )
+                        time.sleep(3.5)
+                        continue
 
             time.sleep(2.0)
     finally:
@@ -564,6 +769,7 @@ def is_at_login_screen(screen) -> bool:
         find_template(screen, "nut_login_main.png", threshold=0.72)
         or find_template(screen, "input_username.png", threshold=0.72)
         or find_template(screen, "input_password.png", threshold=0.72)
+        or find_login_submit_arrow(screen)
     )
 
 
@@ -734,10 +940,12 @@ def dismiss_known_popup(device_id: str, screen, log_fn=print, stop_flag=None) ->
                 log_fn(fmt_log(device_id, "Phát hiện 'Ứng dụng đã dừng' -> đóng bảng & tự mở lại TFT..."))
                 time.sleep(1.5)
                 ensure_tft_foreground(device_id)
-            elif tpl == "nut_bo_qua.png":
+            elif tpl in ("nut_bo_qua.png", "pengu_bo_qua.png"):
                 log_fn(fmt_log(device_id, "Phát hiện 'BỎ QUA HÀNH TRÌNH PENGU?' -> bấm BỎ QUA + xác nhận ✓..."))
-                time.sleep(1.5)
-                adb_tap(device_id, *POS_CONFIRM_PENGU_SKIP)
+                time.sleep(1.4)
+                sc_cf = adb_screencap(device_id)
+                p_ok = find_template(sc_cf, "tich.png", threshold=0.75) or POS_CONFIRM_PENGU_SKIP
+                adb_tap(device_id, *p_ok)
             elif tpl == "tich.png":
                 log_fn(fmt_log(device_id, "Phát hiện cập nhật -> bấm nút tích (tich.png)..."))
             return tpl
@@ -1605,37 +1813,62 @@ def classify_reward(name: str) -> str:
     return "LINHTHU"
 
 
-def log_results(puuid: str, rewards: list[dict], log_fn=print):
+def log_results(
+    puuid: str,
+    rewards: list[dict],
+    account_info: tuple[str, str] | None = None,
+    log_fn=print,
+):
     ts = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
+    u_name, u_pwd = account_info or ("", "")
+    acc_prefix = f"{u_name} | {u_pwd} | {puuid}" if u_name else puuid
     summary = ", ".join(f"{r['name']} x{r['delta']}" for r in rewards) or "Không có vật phẩm"
     with FILE_LOCK:
         with open(FILE_LOG, "a", encoding="utf-8") as f:
-            f.write(f"{puuid} | API_SPIN | {summary} | {ts}\n")
+            f.write(f"{acc_prefix} | API_SPIN | {summary} | {ts}\n")
 
         vip_hits = [r["name"] for r in rewards if classify_reward(r["name"]) in ("HIEM", "HUYCHUONG")]
         if vip_hits:
             with open(FILE_WIN, "a", encoding="utf-8") as f:
-                f.write(f"{puuid} | {', '.join(vip_hits)} | {ts}\n")
-            log_fn(fmt_log("TRÚNG HIẾM", f"Đã lưu vào acc_trung.txt: {', '.join(vip_hits)}"))
+                f.write(f"{acc_prefix} | {', '.join(vip_hits)} | {ts}\n")
+            log_fn(fmt_log("TRÚNG HIẾM", f"Đã lưu vào acc_trung.txt: {u_name or puuid[:8]} -> {', '.join(vip_hits)}"))
 
 
 def run_spin_flow(
     client: TFTApiClient,
     banner_keyword: str = "chibi",
     explicit_banner: tuple[str, str, str] | None = None,
+    account_info: tuple[str, str] | None = None,
+    wait_for_500: bool = False,
     log_fn=print,
-):
+) -> tuple[str, list[dict]]:
     tokens = client.get_treasure_tokens()
-    log_fn(fmt_log("KHO BÁU", f"Số dư: {tokens} Token (acc={client.puuid[:8]}...)"))
-    if tokens < 50:
-        log_fn(fmt_log("KHO BÁU", "Không đủ 50 Token -> bỏ qua quay."))
-        return
+    if wait_for_500 and tokens < 500:
+        for _ in range(4):
+            log_fn(fmt_log("KHO BÁU", f"Hiện có {tokens} Token (<500) -> chờ 5s kiểm tra lại thưởng 500 Token..."))
+            time.sleep(5)
+            tokens = client.get_treasure_tokens()
+            if tokens >= 500:
+                break
 
     if explicit_banner:
         store_id, entry_id, banner_name = explicit_banner
     else:
         store_id, entry_id, banner_name = client.find_treasure_banner(banner_keyword)
-    log_fn(fmt_log("KHO BÁU", f"Banner: {banner_name}"))
+
+    p20 = read_play20_progress_auto(client, device_id=None, trigger_ui_if_missing=False, log_fn=log_fn)
+    tri_an = f"{p20[0]}/{p20[1]}" if p20 is not None else "N/A"
+    bp = client.get_battlepass_progress()
+    pass_txt = f"LV{bp['level']} ({bp['points']} XP)" if bp else "N/A"
+    log_fn(
+        fmt_log(
+            "KHO BÁU",
+            f"Token={tokens} | TriAn={tri_an} | Pass={pass_txt} | Banner={banner_name}",
+        )
+    )
+    if tokens < 50:
+        log_fn(fmt_log("KHO BÁU", "Không đủ 50 Token -> bỏ qua quay."))
+        return banner_name, []
 
     all_rewards = []
     while tokens >= 50:
@@ -1650,7 +1883,8 @@ def run_spin_flow(
         tokens = client.get_treasure_tokens()
         time.sleep(0.5)
 
-    log_results(client.puuid, all_rewards, log_fn=log_fn)
+    log_results(client.puuid, all_rewards, account_info=account_info, log_fn=log_fn)
+    return banner_name, all_rewards
 
 
 def buy_5_champs_and_xp_until_broke(device_id: str, log_fn=print):
@@ -1900,6 +2134,17 @@ def queue_and_enter_match(
 
             sc = adb_screencap(device_id)
 
+            if dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
+                unknown_hits = 0
+                choi_stuck_hits = 0
+                time.sleep(1.8)
+                continue
+
+            if find_template(sc, "nhay_tran.png", threshold=0.75):
+                skip_tutorial_ui(device_id, client=client, log_fn=log_fn)
+                time.sleep(4.0)
+                continue
+
             # Neu thuc te dang o trong ban co roi thi vao luon play_match_until_gg
             if not is_at_lobby(sc) and read_round_stage(sc) is not None:
                 return True
@@ -2056,32 +2301,105 @@ def run_single_match_spin_out(
     queue_id: int = 1090,
     banner_keyword: str = "chibi",
     explicit_banner: tuple[str, str, str] | None = None,
+    auto_switch_acc: bool = False,
+    accounts_file: str = FILE_ACCOUNTS,
+    done_file: str = FILE_DONE_1,
+    current_account: tuple[str, str] | None = None,
     stop_flag=None,
     log_fn=print,
 ):
-    """Chuc nang 1: Cay 1 tran hop le -> Quay Kho bau -> Out (unregister)."""
-    log_fn(fmt_log(device_id, "CHẾ ĐỘ 1: Cày 1 trận -> Quay Kho báu -> Out"))
-    if has_pengu_template():
-        client.replay_skip_pengu(log_fn=log_fn)
-    for attempt in range(1, 4):
+    """Chuc nang 1: Cay 1 tran hop le -> Cho du 500 Token & Quay Banner da chot -> Luu ket qua (ten acc + vat pham).
+    Neu auto_switch_acc=True: tu dong Dang xuat (caidatsanh -> nut_dang_xuat) -> Dang nhap acc 'Thanh cong' tiep theo -> lap lai.
+    """
+    cur_acc_user, cur_acc_pass = current_account or ("", "")
+    log_fn(fmt_log(device_id, "CHẾ ĐỘ 1: Cày 1 trận -> Quay Banner đã chọn -> Lưu kết quả" + (" -> Tự đổi acc" if auto_switch_acc else " -> Out")))
+
+    while True:
         if stop_flag and stop_flag():
             return
-        if not queue_and_enter_match(device_id, client, "1/1", queue_id=queue_id, stop_flag=stop_flag, log_fn=log_fn):
+        if has_pengu_template():
+            client.replay_skip_pengu(log_fn=log_fn)
+
+        match_ok = False
+        for attempt in range(1, 4):
+            if stop_flag and stop_flag():
+                return
+            if not queue_and_enter_match(device_id, client, "1/1", queue_id=queue_id, stop_flag=stop_flag, log_fn=log_fn):
+                break
+            ok = play_match_until_gg(device_id, client, stop_flag=stop_flag, log_fn=log_fn)
+            if stop_flag and stop_flag():
+                return
+            if ok:
+                match_ok = True
+                break
+            log_fn(fmt_log(device_id, f"Trận chưa đạt điều kiện (lần {attempt}/3) -> tìm lại trận mới..."))
+
+        if not match_ok:
+            log_fn(fmt_log(device_id, "Không hoàn thành được trận hợp lệ sau 3 lần -> dừng chế độ 1."))
             return
-        ok = play_match_until_gg(device_id, client, stop_flag=stop_flag, log_fn=log_fn)
-        if stop_flag and stop_flag():
+
+        log_fn(fmt_log(device_id, "Xong trận -> Kiểm tra 500 Token & Quay Banner đã chốt..."))
+        time.sleep(4)
+        if client.ensure_fresh_token(device_id=device_id, stop_flag=stop_flag, log_fn=log_fn):
+            banner_name, rewards = run_spin_flow(
+                client,
+                banner_keyword=banner_keyword,
+                explicit_banner=explicit_banner,
+                account_info=(cur_acc_user, cur_acc_pass) if cur_acc_user else None,
+                wait_for_500=True,
+                log_fn=log_fn,
+            )
+            save_completed_mode1_account(
+                cur_acc_user,
+                cur_acc_pass,
+                client.puuid,
+                banner_name,
+                rewards,
+                done_file=done_file,
+                log_fn=log_fn,
+            )
+            client.unregister_party()
+            log_fn(fmt_log(device_id, f"Đã hoàn tất Chế độ 1 cho acc {cur_acc_user or client.puuid[:8]}."))
+
+        if not auto_switch_acc:
             return
-        if ok:
-            break
-        log_fn(fmt_log(device_id, f"Trận chưa đạt điều kiện (lần {attempt}/3) -> tìm lại trận mới..."))
-    else:
-        log_fn(fmt_log(device_id, "Không hoàn thành được trận hợp lệ sau 3 lần -> dừng chế độ 1."))
-        return
-    log_fn(fmt_log(device_id, "Xong trận -> Kiểm tra & Quay Kho báu..."))
-    if client.ensure_fresh_token(device_id=device_id, stop_flag=stop_flag, log_fn=log_fn):
-        run_spin_flow(client, banner_keyword=banner_keyword, explicit_banner=explicit_banner, log_fn=log_fn)
-        client.unregister_party()
-        log_fn(fmt_log(device_id, "Đã rời party & hoàn tất 1 acc."))
+
+        log_fn(fmt_log(device_id, "[CĐ1 ĐỔI ACC] Tự động ĐĂNG XUẤT & đăng nhập acc 'Thành công' tiếp theo..."))
+        switched = False
+        while not switched:
+            if stop_flag and stop_flag():
+                return
+            nxt = pick_next_account(accounts_file=accounts_file, done_file=done_file)
+            if not nxt:
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"Đã hoàn thành Chế độ 1 cho toàn bộ acc 'Thành công' trong {os.path.basename(accounts_file)} -> DỪNG!",
+                    )
+                )
+                return
+            nxt_user, nxt_pass = nxt
+            logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
+            if stop_flag and stop_flag():
+                return
+            ok_login = login_account(device_id, nxt_user, nxt_pass, stop_flag=stop_flag, log_fn=log_fn)
+            if stop_flag and stop_flag():
+                return
+            if not ok_login:
+                log_fn(fmt_log(device_id, f"[CĐ1 ĐỔI ACC] Đăng nhập {nxt_user} thất bại -> thử acc tiếp theo..."))
+                continue
+            cur_acc_user, cur_acc_pass = nxt_user, nxt_pass
+            new_client, _ = refresh_account_session_and_progress(
+                device_id,
+                client.session_file,
+                stop_flag=stop_flag,
+                log_fn=log_fn,
+            )
+            if stop_flag and stop_flag():
+                return
+            client = new_client
+            log_fn(fmt_log(device_id, f"[CĐ1 ĐỔI ACC] Đã sang acc {cur_acc_user} ({client.puuid[:8]}...) -> bắt đầu cày 1 trận & quay!"))
+            switched = True
 
 
 def read_play20_progress_auto(
