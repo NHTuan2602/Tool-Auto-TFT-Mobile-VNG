@@ -29,9 +29,12 @@ PENGU_RECORD_FLAG = os.path.join(CURRENT_DIR, "pengu_record.flag")
 PENGU_RECORD_RAW = os.path.join(CURRENT_DIR, "pengu_record_raw.jsonl")
 PENGU_TEMPLATE_FILE = os.path.join(CURRENT_DIR, "pengu_skip_template.json")
 PENGU_SKIPPED_PUUIDS: set[str] = set()
+FILE_ACCOUNTS = os.path.join(CURRENT_DIR, "danh_sach_acc_web.txt")
+FILE_DONE_20 = os.path.join(CURRENT_DIR, "acc_hoan_thanh_20.txt")
 FILE_WIN = os.path.join(CURRENT_DIR, "acc_trung.txt")
 FILE_LOG = os.path.join(CURRENT_DIR, "acc_da_lam.txt")
 IMG_PATH = os.path.join(CURRENT_DIR, "img_data")
+USED_ACCS_MEM = set()
 
 
 def _find_ldplayer_adb_candidates() -> list[str]:
@@ -96,6 +99,7 @@ POS_CLOSE_SHOP = (640, 420)
 POS_SETTINGS = (1085, 42)
 POS_SURRENDER = (466, 584)
 POS_CONFIRM_SURRENDER = (732, 420)
+POS_CONFIRM_PENGU_SKIP = (732, 460)
 
 ROUND_OCR_BOX = (330, 0, 530, 34)  # x1, y1, x2, y2 (fallback wide)
 ROUND_OCR_BOXES = (
@@ -135,6 +139,7 @@ NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 FILE_LOCK = threading.Lock()
 DEVICE_PROXY_MAP: dict[str, str] = {}
 RECOVERING_DEVICES: set[str] = set()
+CERT_CHECKED_DEVICES: set[str] = set()
 
 
 def register_device_proxy(device_id: str, proxy_addr: str):
@@ -161,6 +166,11 @@ def get_device_proxy(device_id: str) -> str:
 
 def set_device_proxy(device_id: str, proxy_addr: str):
     try:
+        cur = get_device_proxy(device_id)
+        if proxy_addr == ":0" and not cur:
+            return
+        if cur == proxy_addr:
+            return
         subprocess.run(
             [ADB_EXEC, "-s", device_id, "shell", "settings", "put", "global", "http_proxy", proxy_addr],
             stdout=subprocess.DEVNULL,
@@ -222,9 +232,12 @@ def _prepare_mitm_android_cert() -> tuple[str, str] | tuple[None, None]:
 
 def ensure_system_ca_cert(device_id: str, log_fn=print):
     """Ensure local mitmproxy System CA cert (<hash>.0) is bind-mounted on Android 14 LDPlayer."""
+    if device_id in CERT_CHECKED_DEVICES:
+        return
     disable_anr_dialog(device_id)
     cert_local, cert_name = _prepare_mitm_android_cert()
     if not cert_local or not cert_name:
+        CERT_CHECKED_DEVICES.add(device_id)
         return
     try:
         chk = subprocess.run(
@@ -235,6 +248,7 @@ def ensure_system_ca_cert(device_id: str, log_fn=print):
             timeout=10,
         )
         if chk.returncode == 0 and cert_name in chk.stdout:
+            CERT_CHECKED_DEVICES.add(device_id)
             return
 
         log_fn(fmt_log("CERT", f"Đang tự cài chứng chỉ mitmproxy ({cert_name}) vào {device_id}..."))
@@ -279,6 +293,7 @@ def ensure_system_ca_cert(device_id: str, log_fn=print):
                     creationflags=NO_WINDOW,
                     timeout=10,
                 )
+        CERT_CHECKED_DEVICES.add(device_id)
         log_fn(fmt_log("CERT", f"Đã mount xong chứng chỉ vào {device_id}!"))
     except Exception as e:
         log_fn(fmt_log("CERT", f"Lỗi mount chứng chỉ {device_id}: {e}"))
@@ -320,6 +335,256 @@ def adb_input_text(device_id: str, text: str):
         )
     except Exception:
         pass
+
+
+def pick_next_account(
+    accounts_file: str = FILE_ACCOUNTS,
+    done_file: str = FILE_DONE_20,
+) -> tuple[str, str] | None:
+    """Thread-safe pick of next unused 'Thành công' account from accounts_file (skips done_file)."""
+    if not accounts_file or not os.path.exists(accounts_file):
+        return None
+    with FILE_LOCK:
+        done = set(USED_ACCS_MEM)
+        if done_file and os.path.exists(done_file):
+            try:
+                with open(done_file, "r", encoding="utf-8") as f:
+                    for line in f:
+                        u = line.split("|")[0].strip()
+                        if u:
+                            done.add(u)
+            except Exception:
+                pass
+        try:
+            with open(accounts_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = [p.strip() for p in line.strip().split("|")]
+                    if len(parts) < 2:
+                        continue
+                    user, pwd = parts[0], parts[1]
+                    if not user or not pwd:
+                        continue
+                    if len(parts) >= 4:
+                        status = parts[3]
+                        if "Thành công" not in status:
+                            continue
+                    if user not in done:
+                        USED_ACCS_MEM.add(user)
+                        return user, pwd
+        except Exception:
+            pass
+    return None
+
+
+def save_completed_20_account(
+    username: str,
+    password: str,
+    puuid: str,
+    completed: int,
+    max_matches: int,
+    done_file: str = FILE_DONE_20,
+    log_fn=print,
+):
+    ts = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
+    u_label = username or (puuid[:12] if puuid else "unknown")
+    with FILE_LOCK:
+        with open(done_file, "a", encoding="utf-8") as f:
+            f.write(f"{u_label} | {password} | {puuid} | {completed}/{max_matches} | {ts}\n")
+    log_fn(fmt_log("LƯU ACC", f"Đã lưu acc xong {completed}/{max_matches} vào {os.path.basename(done_file)}: {u_label}"))
+
+
+def logout_current_account(device_id: str, stop_flag=None, log_fn=print) -> bool:
+    """Dang xuat acc hien tai bang nut Cai dat -> Dang xuat (ve man hinh Login)."""
+    log_fn(fmt_log(device_id, "[ĐỔI ACC] Đang đăng xuất tài khoản hiện tại..."))
+    start_t = time.time()
+    while time.time() - start_t < 90:
+        if stop_flag and stop_flag():
+            return False
+        sc = adb_screencap(device_id)
+        if sc is None:
+            time.sleep(1.5)
+            continue
+        if (
+            find_template(sc, "nut_login_main.png")
+            or find_template(sc, "input_username.png")
+            or find_template(sc, "input_password.png")
+        ):
+            log_fn(fmt_log(device_id, "[ĐỔI ACC] Đã đăng xuất về màn hình Đăng nhập!"))
+            return True
+
+        popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
+        if popup:
+            time.sleep(1.5)
+            continue
+
+        pos_out = find_template(sc, "nut_dang_xuat.png", threshold=0.78)
+        if pos_out:
+            adb_tap(device_id, *pos_out)
+            time.sleep(1.0)
+            adb_tap(device_id, *pos_out)
+            time.sleep(3.0)
+            continue
+
+        pos_set = find_template(sc, "nut_cai_dat.png", threshold=0.78)
+        if pos_set:
+            adb_tap(device_id, *pos_set)
+            time.sleep(2.0)
+            continue
+
+        if find_template(sc, "nut_choi_lai.png") or find_template(sc, "nut_dau_thuong.png") or find_ready_or_start_button(sc):
+            adb_tap(device_id, *POS_TRO_VE)
+            time.sleep(1.5)
+            continue
+
+        ensure_tft_foreground(device_id)
+        time.sleep(2.0)
+
+    log_fn(fmt_log(device_id, "[ĐỔI ACC] Chưa thấy nút Đăng xuất sau 90s -> thử reset game."))
+    restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
+    return False
+
+
+def login_account(
+    device_id: str,
+    username: str,
+    password: str,
+    stop_flag=None,
+    log_fn=print,
+) -> bool:
+    """Dang nhap 1 acc cu the (tam tat Proxy ':0' de tranh loi TLS login), tu bo qua Huan luyen (Nhay tran)
+    va Hanh trinh Pengu, sau do bat lai Proxy + restart 1 lan de mitmdump bat token moi.
+    """
+    saved_proxy = DEVICE_PROXY_MAP.get(device_id) or get_device_proxy(device_id)
+    if saved_proxy:
+        DEVICE_PROXY_MAP[device_id] = saved_proxy
+        set_device_proxy(device_id, ":0")
+
+    log_fn(fmt_log(device_id, f"[LOGIN] Bắt đầu đăng nhập acc: {username} (tắt Proxy tạm)..."))
+    typed_user = False
+    typed_pass = False
+    submitted = False
+    logged_in = False
+    start_t = time.time()
+
+    try:
+        while time.time() - start_t < 240:
+            if stop_flag and stop_flag():
+                return False
+            sc = adb_screencap(device_id)
+            if sc is None:
+                time.sleep(1.5)
+                continue
+
+            popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
+            if popup:
+                if popup == "nut_ket_noi_lai.png":
+                    start_t = time.time()
+                time.sleep(1.5)
+                continue
+
+            if find_template(sc, "bao_loi_login.png"):
+                log_fn(fmt_log(device_id, f"[LOGIN] Acc {username} báo lỗi đăng nhập!"))
+                return False
+
+            stage_now = read_round_stage(sc)
+            if stage_now is not None and stage_now <= (1, 3):
+                log_fn(fmt_log(device_id, f"[HUẤN LUYỆN] Phát hiện trận huấn luyện ({stage_now[0]}-{stage_now[1]}) -> Cài đặt -> Nhảy trận!"))
+                trigger_surrender(device_id, log_fn=log_fn)
+                time.sleep(4.0)
+                continue
+
+            if is_at_lobby(sc):
+                pos_bq = find_template(sc, "nut_bo_qua.png", threshold=0.78)
+                if pos_bq:
+                    adb_tap(device_id, *pos_bq)
+                    time.sleep(1.5)
+                    adb_tap(device_id, *POS_CONFIRM_PENGU_SKIP)
+                    time.sleep(2.0)
+                    continue
+                log_fn(fmt_log(device_id, f"[LOGIN] {username} đã vào sảnh thành công!"))
+                logged_in = True
+                break
+
+            for tpl in ("popup_tan_thu.png", "nut_chap_nhan.png", "checkbox_terms.png", "nut_checkbox.png"):
+                pos = find_template(sc, tpl, threshold=0.80)
+                if pos:
+                    adb_tap(device_id, *pos)
+                    time.sleep(1.5)
+                    break
+            else:
+                pos_btn = find_template(sc, "nut_login_main.png")
+                if pos_btn:
+                    adb_tap(device_id, *pos_btn)
+                    typed_user = False
+                    typed_pass = False
+                    submitted = False
+                    time.sleep(2.0)
+                    continue
+
+                pos_u = find_template(sc, "input_username.png")
+                if pos_u and not typed_user:
+                    adb_tap(device_id, *pos_u)
+                    time.sleep(0.3)
+                    adb_input_text(device_id, username)
+                    typed_user = True
+                    time.sleep(0.4)
+
+                pos_p = find_template(sc, "input_password.png")
+                if pos_p and not typed_pass:
+                    adb_tap(device_id, *pos_p)
+                    time.sleep(0.3)
+                    adb_input_text(device_id, password)
+                    typed_pass = True
+                    time.sleep(0.4)
+
+                pos_next = find_template(sc, "nut_mui_ten.png", threshold=0.80)
+                if pos_next and typed_user and typed_pass and not submitted:
+                    adb_tap(device_id, *pos_next)
+                    submitted = True
+                    log_fn(fmt_log(device_id, f"[LOGIN] Đã điền {username} & bấm mũi tên đỏ (nếu hiện Captcha, giải tay trên giả lập)..."))
+                    time.sleep(3.5)
+                    continue
+
+            time.sleep(2.0)
+    finally:
+        if saved_proxy:
+            ensure_system_ca_cert(device_id, log_fn=log_fn)
+            set_device_proxy(device_id, saved_proxy)
+
+    if logged_in and saved_proxy and not (stop_flag and stop_flag()):
+        log_fn(fmt_log(device_id, "[LOGIN] Bật lại Proxy & khởi động lại TFT 1 lần để mitmdump bắt token acc mới..."))
+        restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn, allow_login_recovery=False)
+    return logged_in
+
+
+def auto_fill_login_if_needed(
+    device_id: str,
+    accounts_file: str = FILE_ACCOUNTS,
+    done_file: str = FILE_DONE_20,
+    stop_flag=None,
+    log_fn=print,
+) -> tuple[str, str] | None:
+    """If emulator is at Riot/VNG login screen, pick next 'Thành công' account and log in.
+    Returns (username, password) if logged in, else None.
+    """
+    sc = adb_screencap(device_id)
+    if is_at_lobby(sc) or read_round_stage(sc) is not None:
+        return None
+
+    if not (
+        find_template(sc, "nut_login_main.png")
+        or find_template(sc, "input_username.png")
+        or find_template(sc, "input_password.png")
+    ):
+        return None
+
+    acc = pick_next_account(accounts_file=accounts_file, done_file=done_file)
+    if not acc:
+        log_fn(fmt_log(device_id, f"Hết acc 'Thành công' trong {os.path.basename(accounts_file)} để tự điền."))
+        return None
+    username, password = acc
+    ok = login_account(device_id, username, password, stop_flag=stop_flag, log_fn=log_fn)
+    return (username, password) if ok else None
 
 
 def adb_tap(device_id: str, x: int, y: int):
@@ -456,6 +721,14 @@ def dismiss_known_popup(device_id: str, screen, log_fn=print, stop_flag=None) ->
             adb_tap(device_id, *pos)
             if tpl == "nut_doi_anr.png":
                 log_fn(fmt_log(device_id, "Phát hiện bảng Không phản hồi (ANR) -> bấm Đợi..."))
+            elif tpl == "nut_dong_ung_dung.png":
+                log_fn(fmt_log(device_id, "Phát hiện 'Ứng dụng đã dừng' -> đóng bảng & tự mở lại TFT..."))
+                time.sleep(1.5)
+                ensure_tft_foreground(device_id)
+            elif tpl == "nut_bo_qua.png":
+                log_fn(fmt_log(device_id, "Phát hiện 'BỎ QUA HÀNH TRÌNH PENGU?' -> bấm BỎ QUA + xác nhận ✓..."))
+                time.sleep(1.5)
+                adb_tap(device_id, *POS_CONFIRM_PENGU_SKIP)
             elif tpl == "tich.png":
                 log_fn(fmt_log(device_id, "Phát hiện cập nhật -> bấm nút tích (tich.png)..."))
             return tpl
@@ -1171,6 +1444,18 @@ class TFTApiClient:
             return resp.status_code == 200
         except Exception:
             return None
+
+    def leave_active_game(self) -> bool:
+        """Leave/skip tutorial or active GSM session via DELETE /gsm/v1/ledge/region/{region}/puuid/{puuid}."""
+        self.refresh_from_disk()
+        if not self.bearer or not self.puuid or self.is_expired(buffer_sec=5):
+            return False
+        try:
+            url = f"{self.host}/gsm/v1/ledge/region/{self.region}/puuid/{self.puuid}"
+            resp = self.http.delete(url, headers=self._headers(), timeout=15)
+            return 200 <= resp.status_code < 300
+        except Exception:
+            return False
 
     def unregister_party(self) -> int:
         try:
@@ -1899,13 +2184,20 @@ def run_farm_loop(
     device_id: str = "emulator-5554",
     max_matches: int = 20,
     queue_id: int = 1090,
+    auto_switch_acc: bool = False,
+    accounts_file: str = FILE_ACCOUNTS,
+    done_file: str = FILE_DONE_20,
+    current_account: tuple[str, str] | None = None,
     stop_flag=None,
     log_fn=print,
 ):
     """Chuc nang 2: Tu doc tien do Nhiem Vu Tri An (VD 2/20) va cay du so tran con thieu.
-    Khi da du 20/20, moi 10 phut quet lai API xem co acc/tien do moi khong; neu khong thi
-    chay thu 1 tran kiem tra xem co thay doi khong.
+    Khi da du 20/20:
+      - Luu acc xong vao file rieng (acc_hoan_thanh_20.txt).
+      - Neu auto_switch_acc=True: tu dong Dang xuat -> Dang nhap acc 'Thanh cong' tiep theo trong accounts_file -> cay tiep 20 tran.
+      - Neu auto_switch_acc=False: moi 10 phut quet lai API xem co acc/tien do moi khong.
     """
+    cur_acc_user, cur_acc_pass = current_account or ("", "")
     completed = 0
     api_synced = False
     if has_pengu_template():
@@ -2000,7 +2292,69 @@ def run_farm_loop(
                     )
             time.sleep(3)
 
-        # Da du max_matches (20/20): moi 10 phut quet xem co API/acc moi khong; neu khong thi chay thu 1 tran kiem tra
+        # Da du max_matches (20/20): luu acc xong ra file rieng
+        save_completed_20_account(
+            cur_acc_user,
+            cur_acc_pass,
+            client.puuid,
+            completed,
+            max_matches,
+            done_file=done_file,
+            log_fn=log_fn,
+        )
+
+        if auto_switch_acc:
+            log_fn(
+                fmt_log(
+                    device_id,
+                    f"Đã đủ {completed}/{max_matches} trận -> Tự động ĐĂNG XUẤT & đổi sang acc 'Thành công' tiếp theo...",
+                )
+            )
+            switched = False
+            while not switched:
+                if stop_flag and stop_flag():
+                    return
+                nxt = pick_next_account(accounts_file=accounts_file, done_file=done_file)
+                if not nxt:
+                    log_fn(
+                        fmt_log(
+                            device_id,
+                            f"Đã cày hết toàn bộ acc 'Thành công' trong {os.path.basename(accounts_file)} -> DỪNG!",
+                        )
+                    )
+                    return
+                nxt_user, nxt_pass = nxt
+                logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                if stop_flag and stop_flag():
+                    return
+                ok_login = login_account(device_id, nxt_user, nxt_pass, stop_flag=stop_flag, log_fn=log_fn)
+                if stop_flag and stop_flag():
+                    return
+                if not ok_login:
+                    log_fn(fmt_log(device_id, f"[ĐỔI ACC] Đăng nhập {nxt_user} thất bại -> thử acc tiếp theo..."))
+                    continue
+
+                cur_acc_user, cur_acc_pass = nxt_user, nxt_pass
+                new_client, p20_new = refresh_account_session_and_progress(
+                    device_id,
+                    client.session_file,
+                    stop_flag=stop_flag,
+                    log_fn=log_fn,
+                )
+                if stop_flag and stop_flag():
+                    return
+                client = new_client
+                completed = p20_new[0] if p20_new is not None else 0
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"[ĐỔI ACC] Đã sang acc {cur_acc_user} ({client.puuid[:8]}...) -> Tri Ân {completed}/{max_matches}, bắt đầu cày tiếp!",
+                    )
+                )
+                switched = True
+            continue
+
+        # auto_switch_acc=False: moi 10 phut quet xem co API/acc moi khong; neu khong thi chay thu 1 tran kiem tra
         log_fn(
             fmt_log(
                 device_id,

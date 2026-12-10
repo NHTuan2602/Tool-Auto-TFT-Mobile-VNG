@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import tft_api_tool as core
 
@@ -55,7 +55,7 @@ class TFTHybridApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("TFT Hybrid Tool (API + Multi-LD)")
-        self.root.geometry("980x640")
+        self.root.geometry("980x680")
         self.root.resizable(False, False)
 
         self.stop_requested = False
@@ -114,6 +114,11 @@ class TFTHybridApp:
         ttk.Button(cfg, text="Tải Banner", command=self.on_load_banners, width=12).grid(row=1, column=3, sticky=tk.W, padx=4)
         ttk.Button(cfg, text="Xác nhận Banner", command=self.on_confirm_banner, width=16).grid(row=1, column=4, sticky=tk.W, padx=4)
 
+        self.auto_login_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(cfg, text="Tự đổi acc (20 trận -> Đăng xuất/Nhập)", variable=self.auto_login_var).grid(
+            row=1, column=5, sticky=tk.W, padx=4
+        )
+
         ttk.Label(cfg, text="Chức năng:").grid(row=2, column=0, sticky=tk.W, padx=4, pady=4)
         self.mode_var = tk.StringVar(value=MODE_ONE)
         mode_cb = ttk.Combobox(
@@ -133,13 +138,20 @@ class TFTHybridApp:
         self.pass_level_var = tk.StringVar(value="43")
         ttk.Entry(cfg, textvariable=self.pass_level_var, width=8).grid(row=2, column=5, sticky=tk.W, padx=4)
 
+        ttk.Label(cfg, text="File danh sách acc:").grid(row=3, column=0, sticky=tk.W, padx=4, pady=4)
+        self.accounts_file_var = tk.StringVar(value=core.FILE_ACCOUNTS)
+        ttk.Entry(cfg, textvariable=self.accounts_file_var, width=36).grid(row=3, column=1, columnspan=2, sticky=tk.W, padx=4)
+        ttk.Button(cfg, text="Chọn file...", command=self.on_browse_accounts_file, width=12).grid(row=3, column=3, sticky=tk.W, padx=4)
+        ttk.Button(cfg, text="Mở file acc", command=self.on_open_accounts_file, width=16).grid(row=3, column=4, sticky=tk.W, padx=4)
+        ttk.Label(cfg, text="Lưu xong: acc_hoan_thanh_20.txt", foreground="#4b5563").grid(row=3, column=5, sticky=tk.W, padx=4)
+
         self.banner_status_var = tk.StringVar(value="Banner: CHƯA XÁC NHẬN")
         self.banner_status_lbl = tk.Label(cfg, textvariable=self.banner_status_var, fg="#b45309", anchor="w")
-        self.banner_status_lbl.grid(row=3, column=0, columnspan=4, sticky=tk.W, padx=4, pady=(2, 0))
+        self.banner_status_lbl.grid(row=4, column=0, columnspan=4, sticky=tk.W, padx=4, pady=(2, 0))
 
         self.pengu_status_var = tk.StringVar(value="")
         self.pengu_status_lbl = tk.Label(cfg, textvariable=self.pengu_status_var, fg="#1d4ed8", anchor="w")
-        self.pengu_status_lbl.grid(row=3, column=4, columnspan=2, sticky=tk.W, padx=4, pady=(2, 0))
+        self.pengu_status_lbl.grid(row=4, column=4, columnspan=2, sticky=tk.W, padx=4, pady=(2, 0))
         self._refresh_pengu_status()
 
         btns = ttk.Frame(frm)
@@ -199,6 +211,30 @@ class TFTHybridApp:
         self.log_box.configure(state=tk.NORMAL)
         self.log_box.delete("1.0", tk.END)
         self.log_box.configure(state=tk.DISABLED)
+
+    def on_browse_accounts_file(self):
+        path = filedialog.askopenfilename(
+            title="Chọn file danh sách tài khoản",
+            initialdir=APP_DIR,
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        if path:
+            self.accounts_file_var.set(path)
+            self.log(core.fmt_log("ACC", f"Đã chọn file danh sách acc: {path}"))
+
+    def on_open_accounts_file(self):
+        path = self.accounts_file_var.get().strip() or core.FILE_ACCOUNTS
+        if not os.path.exists(path):
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("# Dinh dang: tai_khoan|mat_khau|ngay_gio|Thành công  (hoac tai_khoan|mat_khau)\n")
+            except Exception as e:
+                self.log(core.fmt_log("ACC", f"Không tạo được file {path}: {e}"))
+                return
+        try:
+            os.startfile(path)
+        except Exception as e:
+            self.log(core.fmt_log("ACC", f"Không mở được file {path}: {e}"))
 
     def on_scan_adb(self):
         devs = core.list_adb_devices()
@@ -502,6 +538,16 @@ class TFTHybridApp:
 
     def _run_rescan_worker(self, device_id: str, session_path: str):
         try:
+            acc_file = self.accounts_file_var.get().strip() or core.FILE_ACCOUNTS
+            logged_acc = None
+            if self.auto_login_var.get():
+                logged_acc = core.auto_fill_login_if_needed(
+                    device_id,
+                    accounts_file=acc_file,
+                    done_file=core.FILE_DONE_20,
+                    stop_flag=lambda: self.stop_requested,
+                    log_fn=self.log,
+                )
             target = int(self.matches_var.get().strip() or "20")
             client, p20 = core.refresh_account_session_and_progress(
                 device_id,
@@ -524,6 +570,10 @@ class TFTHybridApp:
                         client,
                         device_id=device_id,
                         max_matches=target,
+                        auto_switch_acc=self.auto_login_var.get(),
+                        accounts_file=acc_file,
+                        done_file=core.FILE_DONE_20,
+                        current_account=logged_acc,
                         stop_flag=lambda: self.stop_requested,
                         log_fn=self.log,
                     )
@@ -545,6 +595,10 @@ class TFTHybridApp:
                     client,
                     device_id=device_id,
                     max_matches=target,
+                    auto_switch_acc=self.auto_login_var.get(),
+                    accounts_file=acc_file,
+                    done_file=core.FILE_DONE_20,
+                    current_account=logged_acc,
                     stop_flag=lambda: self.stop_requested,
                     log_fn=self.log,
                 )
@@ -561,6 +615,16 @@ class TFTHybridApp:
 
     def _run_worker(self, device_id: str, session_path: str):
         try:
+            acc_file = self.accounts_file_var.get().strip() or core.FILE_ACCOUNTS
+            logged_acc = None
+            if self.auto_login_var.get():
+                logged_acc = core.auto_fill_login_if_needed(
+                    device_id,
+                    accounts_file=acc_file,
+                    done_file=core.FILE_DONE_20,
+                    stop_flag=lambda: self.stop_requested,
+                    log_fn=self.log,
+                )
             mode = self.mode_var.get()
             need_api_now = mode in (MODE_CHECK, MODE_SPIN)
             session_data = core.wait_for_session_file(
@@ -622,6 +686,10 @@ class TFTHybridApp:
                     client,
                     device_id=device_id,
                     max_matches=matches,
+                    auto_switch_acc=self.auto_login_var.get(),
+                    accounts_file=acc_file,
+                    done_file=core.FILE_DONE_20,
+                    current_account=logged_acc,
                     stop_flag=lambda: self.stop_requested,
                     log_fn=self.log,
                 )

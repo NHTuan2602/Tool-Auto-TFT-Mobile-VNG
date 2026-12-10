@@ -17,6 +17,8 @@ PENGU_IGNORE_PATH_PARTS = (
     "/parties-ledge/",
     "/team-builder-ledge/",
     "/missions/tags",
+    "/profiles-sgp/",
+    "/gsm/v1/loadouts/",
     "/telemetry",
     "/metrics",
     "/logs",
