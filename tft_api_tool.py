@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import smtplib
 import struct
 import subprocess
 import sys
@@ -13,6 +14,9 @@ import time
 import unicodedata
 import uuid
 from datetime import datetime
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.utils import formataddr
 
 import cv2
 import numpy as np
@@ -34,6 +38,8 @@ FILE_DONE_1 = os.path.join(CURRENT_DIR, "acc_mode1_hoan_thanh.txt")
 FILE_DONE_20 = os.path.join(CURRENT_DIR, "acc_hoan_thanh_20.txt")
 FILE_WIN = os.path.join(CURRENT_DIR, "acc_trung.txt")
 FILE_LOG = os.path.join(CURRENT_DIR, "acc_da_lam.txt")
+NOTIFY_CONFIG_FILE = os.path.join(CURRENT_DIR, "notify_config.json")
+NOTIFY_ENABLED = True
 IMG_PATH = os.path.join(CURRENT_DIR, "img_data")
 USED_ACCS_MEM = set()
 
@@ -89,8 +95,24 @@ MISSIONS_PRODUCT_ID = "d1c2664a-5938-4c41-8d1b-61fd51052c22"
 DEFAULT_STORE_ID = "beb18611-ad1f-46b1-9c26-cd69979d83e2"
 DEFAULT_CATALOG_ENTRY_ID = "844b99e8-8780-4c3f-a0f4-fd6f8d378e2d"
 
-KEYWORDS_VIP = ("chibi", "ti ni", "hang hieu", "dac cap", "prestige", "unbound", "arena", "san dau")
+KEYWORDS_VIP = (
+    "chibi",
+    "ti ni",
+    "hang hieu",
+    "dac cap",
+    "dang cap",
+    "prestige",
+    "unbound",
+    "arena",
+    "san dau",
+    "mythic",
+)
 KEYWORDS_MEDALLION = ("mythic medallion", "medallion", "huy chuong")
+BANNER_STOPWORDS = {
+    "drop", "table", "price", "with", "the", "and", "for", "set", "tft",
+    "treasure", "realm", "realms", "store", "banner", "default", "fallback",
+    "chibi", "prestige", "unbound", "arena", "standard", "highlight", "reward",
+}
 
 # Pixel-measured 1280x720 in-game coordinates (LD14)
 POS_BUY_XP = (75, 650)
@@ -1822,21 +1844,133 @@ class TFTApiClient:
         return False
 
 
-def classify_reward(name: str) -> str:
-    low = name.lower()
-    if "realm crystal" in low:
+def _strip_vn(text: str) -> str:
+    text = text.replace("Đ", "D").replace("đ", "d")
+    norm = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in norm if not unicodedata.combining(ch)).lower()
+
+
+def _extract_banner_featured_tokens(banner_name: str) -> list[str]:
+    if not banner_name:
+        return []
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", _strip_vn(banner_name))
+    toks = []
+    for w in cleaned.split():
+        if len(w) < 4 or w.isdigit() or w in BANNER_STOPWORDS:
+            continue
+        toks.append(w)
+    return toks
+
+
+def classify_reward(name: str, banner_name: str = "") -> str:
+    low = _strip_vn(name)
+    if "realm crystal" in low or "fallback reward" in low:
         return "SKIP"
-    if any(k in low for k in KEYWORDS_VIP):
-        return "HIEM"
+    # Kiem tra Huy chuong TRUOC (tranh trung tu khoa 'mythic' cua 'Mythic Medallion')
     if any(k in low for k in KEYWORDS_MEDALLION):
         return "HUYCHUONG"
+    if any(k in low for k in KEYWORDS_VIP):
+        return "HIEM"
+    # Linh thu tim noi bat trong banner (ten trung tu khoa banner va khong phai linh thu 1 Star thuong)
+    if banner_name and "1 star" not in low:
+        btoks = _extract_banner_featured_tokens(banner_name)
+        if btoks and any(re.search(rf"\b{re.escape(t)}\b", low) for t in btoks):
+            return "HIEM"
     return "LINHTHU"
+
+
+def load_notify_config() -> dict:
+    if not os.path.exists(NOTIFY_CONFIG_FILE):
+        return {}
+    try:
+        with open(NOTIFY_CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def send_rare_notification(
+    acc_label: str,
+    password: str,
+    puuid: str,
+    banner_name: str,
+    rare_items: list[str],
+    log_fn=print,
+):
+    """Gui thong bao (am thanh Windows + Email/Webhook trong notify_config.json) chi khi trung
+    linh thu tim trong banner / hang hieu (HIEM). KHONG thong bao khi ra Huy chuong.
+    """
+    if not NOTIFY_ENABLED or not rare_items:
+        return
+    items_str = ", ".join(rare_items)
+    ts = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
+    log_fn(fmt_log("NỔ HŨ!", f"TRÚNG HIẾM/HÀNG HIỆU: {acc_label} -> {items_str} (Banner: {banner_name})"))
+
+    def _notify_worker():
+        if os.name == "nt":
+            try:
+                import winsound
+                for freq in (880, 1175, 1568):
+                    winsound.Beep(freq, 180)
+                    time.sleep(0.06)
+            except Exception:
+                pass
+
+        cfg = load_notify_config()
+        if cfg.get("enable_email") and cfg.get("sender_email") and cfg.get("sender_pass") and cfg.get("receiver_email"):
+            try:
+                msg = MIMEMultipart()
+                msg["Subject"] = f"NỔ HŨ TFT: {acc_label} trúng {items_str}!"
+                msg["From"] = formataddr(("TFT Hybrid Tool", cfg["sender_email"]))
+                msg["To"] = cfg["receiver_email"]
+                body = (
+                    f"Tool vừa quay trúng LINH THÚ TÍM / HÀNG HIỆU:\n"
+                    f"- Tài khoản: {acc_label}\n"
+                    f"- Mật khẩu: {password or '(không có)'}\n"
+                    f"- PUUID: {puuid}\n"
+                    f"- Banner: {banner_name or 'N/A'}\n"
+                    f"- Vật phẩm trúng: {items_str}\n"
+                    f"- Thời gian: {ts}\n"
+                )
+                msg.attach(MIMEText(body, "plain", "utf-8"))
+                server = smtplib.SMTP("smtp.gmail.com", 587, timeout=15)
+                server.starttls()
+                server.login(cfg["sender_email"], cfg["sender_pass"])
+                server.sendmail(cfg["sender_email"], cfg["receiver_email"], msg.as_string())
+                server.quit()
+                log_fn(fmt_log("THÔNG BÁO", f"Đã gửi Email nổ hũ tới {cfg['receiver_email']}!"))
+            except Exception as e:
+                log_fn(fmt_log("THÔNG BÁO", f"Lỗi gửi Email: {e}"))
+
+        hook = (cfg.get("webhook_url") or "").strip()
+        if hook.startswith("http"):
+            try:
+                if "discord.com/api/webhooks" in hook or "discordapp.com/api/webhooks" in hook:
+                    payload = {
+                        "content": f"**NỔ HŨ TFT** | Acc: `{acc_label}` | Trúng: **{items_str}** | Banner: `{banner_name}` | {ts}"
+                    }
+                else:
+                    payload = {
+                        "username": acc_label,
+                        "password": password,
+                        "reward": items_str,
+                        "banner": banner_name,
+                        "puuid": puuid,
+                    }
+                requests.post(hook, json=payload, timeout=10)
+                log_fn(fmt_log("THÔNG BÁO", "Đã gửi thông báo Webhook!"))
+            except Exception as e:
+                log_fn(fmt_log("THÔNG BÁO", f"Lỗi gửi Webhook: {e}"))
+
+    threading.Thread(target=_notify_worker, daemon=True).start()
 
 
 def log_results(
     puuid: str,
     rewards: list[dict],
     account_info: tuple[str, str] | None = None,
+    banner_name: str = "",
     log_fn=print,
 ):
     ts = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
@@ -1847,11 +1981,22 @@ def log_results(
         with open(FILE_LOG, "a", encoding="utf-8") as f:
             f.write(f"{acc_prefix} | API_SPIN | {summary} | {ts}\n")
 
-        vip_hits = [r["name"] for r in rewards if classify_reward(r["name"]) in ("HIEM", "HUYCHUONG")]
+        hiem_hits = [r["name"] for r in rewards if classify_reward(r["name"], banner_name) == "HIEM"]
+        vip_hits = [r["name"] for r in rewards if classify_reward(r["name"], banner_name) in ("HIEM", "HUYCHUONG")]
         if vip_hits:
             with open(FILE_WIN, "a", encoding="utf-8") as f:
                 f.write(f"{acc_prefix} | {', '.join(vip_hits)} | {ts}\n")
             log_fn(fmt_log("TRÚNG HIẾM", f"Đã lưu vào acc_trung.txt: {u_name or puuid[:8]} -> {', '.join(vip_hits)}"))
+
+    if hiem_hits:
+        send_rare_notification(
+            u_name or puuid[:12],
+            u_pwd,
+            puuid,
+            banner_name,
+            hiem_hits,
+            log_fn=log_fn,
+        )
 
 
 def run_spin_flow(
@@ -1897,13 +2042,13 @@ def run_spin_flow(
         rewards = client.spin_treasure_realm(qty, store_id, entry_id)
         all_rewards.extend(rewards)
         for r in rewards:
-            tag = classify_reward(r["name"])
+            tag = classify_reward(r["name"], banner_name)
             if tag != "SKIP":
                 log_fn(fmt_log("KHO BÁU", f"  + [{tag}] {r['name']} x{r['delta']}"))
         tokens = client.get_treasure_tokens()
         time.sleep(0.5)
 
-    log_results(client.puuid, all_rewards, account_info=account_info, log_fn=log_fn)
+    log_results(client.puuid, all_rewards, account_info=account_info, banner_name=banner_name, log_fn=log_fn)
     return banner_name, all_rewards
 
 

@@ -198,6 +198,13 @@ class TFTHybridApp:
             text="Đăng nhập ngay",
             command=self.on_login_now,
             width=16,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        self.notify_rare_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            btns2,
+            text="Thông báo nổ hũ (Tím/Hàng hiệu)",
+            variable=self.notify_rare_var,
+            command=self._on_toggle_notify,
         ).pack(side=tk.LEFT)
 
         self.log_box = scrolledtext.ScrolledText(frm, height=24, state=tk.DISABLED, font=("Consolas", 9))
@@ -346,6 +353,11 @@ class TFTHybridApp:
                     self.log(core.fmt_log(dev, f"Lỗi replay Pengu: {e}"))
 
         threading.Thread(target=_run, daemon=True).start()
+
+    def _on_toggle_notify(self):
+        core.NOTIFY_ENABLED = bool(self.notify_rare_var.get())
+        st = "BẬT" if core.NOTIFY_ENABLED else "TẮT"
+        self.log(core.fmt_log("THÔNG BÁO", f"Thông báo trúng Linh thú tím / Hàng hiệu (bỏ qua Huy chương): {st}"))
 
     def on_login_now(self):
         devices = [d.strip() for d in self.devices_var.get().split(",") if d.strip()]
