@@ -849,7 +849,7 @@ class TFTHybridApp:
                     self.log(
                         core.fmt_log(
                             device_id,
-                            f"[QUÉT LẠI] Acc {client.puuid[:8]}... đang có {cur}/{goal} trận Tri Ân (khác {target}) -> tự động chạy tiếp {target - cur} trận!",
+                            f"[QUÉT LẠI] Acc {client.display_account()} đang có {cur}/{goal} trận Tri Ân (khác {target}) -> tự động chạy tiếp {target - cur} trận!",
                         )
                     )
                     core.run_farm_loop(
@@ -867,7 +867,7 @@ class TFTHybridApp:
                     self.log(
                         core.fmt_log(
                             device_id,
-                            f"[QUÉT LẠI] Acc {client.puuid[:8]}... đã đạt {cur}/{goal} trận Tri Ân -> đủ mục tiêu {target}, không chạy thêm.",
+                            f"[QUÉT LẠI] Acc {client.display_account()} đã đạt {cur}/{goal} trận Tri Ân -> đủ mục tiêu {target}, không chạy thêm.",
                         )
                     )
             else:
@@ -945,9 +945,20 @@ class TFTHybridApp:
                 tri_an = f"{p20[0]}/{p20[1]}" if p20 is not None else "N/A"
                 bp = client.get_battlepass_progress()
                 pass_txt = f"LV{bp['level']} ({bp['points']} XP)" if bp else "N/A"
-                self.log(core.fmt_log(device_id, f"Token={tokens} | TriAn={tri_an} | Pass={pass_txt} | InGame={in_game} | Banner={bname}"))
+                self.log(
+                    core.fmt_log(
+                        device_id,
+                        f"Acc={client.display_account()} | Token={tokens} | TriAn={tri_an} | Pass={pass_txt} | InGame={in_game} | Banner={bname}",
+                    )
+                )
             elif mode == MODE_SPIN:
-                core.run_spin_flow(client, explicit_banner=explicit_banner, log_fn=self.log)
+                real_acc = core.resolve_real_account(client, accounts_file=acc_file)
+                core.run_spin_flow(
+                    client,
+                    explicit_banner=explicit_banner,
+                    account_info=real_acc if real_acc[0] else None,
+                    log_fn=self.log,
+                )
             elif mode == MODE_ONE:
                 core.run_single_match_spin_out(
                     client,

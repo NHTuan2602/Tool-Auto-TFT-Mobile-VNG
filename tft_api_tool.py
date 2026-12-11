@@ -528,6 +528,43 @@ def pick_next_account(
     return None
 
 
+def lookup_account_password(username: str, accounts_file: str = FILE_ACCOUNTS) -> str:
+    """Tra mat khau theo ten dang nhap (khong phan biet hoa/thuong) tu file danh sach acc."""
+    if not username or not accounts_file or not os.path.exists(accounts_file):
+        return ""
+    u_low = username.strip().lower()
+    try:
+        with open(accounts_file, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = [p.strip() for p in line.strip().split("|")]
+                if len(parts) >= 2 and parts[0].lower() == u_low:
+                    return parts[1]
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_real_account(
+    client: "TFTApiClient",
+    cur_user: str = "",
+    cur_pass: str = "",
+    accounts_file: str = FILE_ACCOUNTS,
+) -> tuple[str, str]:
+    """Lay dung ten dang nhap that tu JWT user_info_token cua Riot va tra lai mat khau tuong ung."""
+    try:
+        client.refresh_from_disk()
+    except Exception:
+        pass
+    real_u = (client.username or "").strip() or (cur_user or "").strip()
+    if not real_u:
+        return "", ""
+    if cur_pass and cur_user and real_u.lower() == cur_user.strip().lower():
+        real_p = cur_pass
+    else:
+        real_p = lookup_account_password(real_u, accounts_file=accounts_file) or (cur_pass if not client.username else "")
+    return real_u, real_p
+
+
 def save_completed_20_account(
     username: str,
     password: str,
@@ -540,6 +577,8 @@ def save_completed_20_account(
     ts = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
     u_label = username or (puuid[:12] if puuid else "unknown")
     with FILE_LOCK:
+        if username:
+            USED_ACCS_MEM.add(username)
         with open(done_file, "a", encoding="utf-8") as f:
             f.write(f"{u_label} | {password} | {puuid} | {completed}/{max_matches} | {ts}\n")
     log_fn(fmt_log("LƯU ACC", f"Đã lưu acc xong {completed}/{max_matches} vào {os.path.basename(done_file)}: {u_label}"))
@@ -559,6 +598,8 @@ def save_completed_mode1_account(
     items = [f"{r['name']} x{r['delta']}" for r in rewards if classify_reward(r["name"]) != "SKIP"]
     summary = ", ".join(items) or "Chỉ ra Pha Lê / Không có vật phẩm"
     with FILE_LOCK:
+        if username:
+            USED_ACCS_MEM.add(username)
         with open(done_file, "a", encoding="utf-8") as f:
             f.write(f"{u_label} | {password} | {puuid} | {banner_name} | {summary} | {ts}\n")
     log_fn(fmt_log("LƯU CĐ1", f"Đã lưu vào {os.path.basename(done_file)}: {u_label} -> {summary}"))
@@ -1938,6 +1979,9 @@ class TFTApiClient:
             "TFT/Shipping.rls-19.1.0.6045507 (http-eventloop) Android/14",
         )
         self.user_info_token = session_data.get("user_info_token", "")
+        self.username = ""
+        self.riot_id = ""
+        self._parse_user_info_token()
         self.leagues_token = session_data.get("leagues_token", "")
         self.pp_bearer = session_data.get("pp_bearer", "")
         self.pp_exp = int(session_data.get("pp_exp", 0) or 0)
@@ -1950,6 +1994,27 @@ class TFTApiClient:
             }
         }
         self.http = requests.Session(impersonate="chrome124")
+
+    def _parse_user_info_token(self):
+        if not self.user_info_token:
+            return
+        try:
+            payload = decode_jwt_payload(self.user_info_token)
+            u = (payload.get("username") or payload.get("preferred_username") or "").strip()
+            acct = payload.get("acct") or {}
+            gn = (acct.get("game_name") or "").strip()
+            tl = (acct.get("tag_line") or "").strip()
+            if u:
+                self.username = u
+            elif gn:
+                self.username = gn
+            if gn:
+                self.riot_id = f"{gn}#{tl}" if tl else gn
+        except Exception:
+            pass
+
+    def display_account(self) -> str:
+        return self.username or (self.puuid[:12] if self.puuid else "unknown")
 
     def _headers(self) -> dict:
         return {
@@ -1987,6 +2052,9 @@ class TFTApiClient:
                         self.updated_at = new_upd
                         self.host = data.get("host", self.host)
                         self.user_info_token = data.get("user_info_token", "")
+                        self.username = ""
+                        self.riot_id = ""
+                        self._parse_user_info_token()
                         self.leagues_token = data.get("leagues_token", "")
                         self.pp_bearer = data.get("pp_bearer", "")
                         self.pp_exp = int(data.get("pp_exp", 0) or 0)
@@ -2003,8 +2071,9 @@ class TFTApiClient:
                         self.updated_at = max(self.updated_at, new_upd)
                         self.host = data.get("host", self.host)
                         updated = True
-                    if data.get("user_info_token") and not self.user_info_token:
+                    if data.get("user_info_token") and data["user_info_token"] != self.user_info_token:
                         self.user_info_token = data["user_info_token"]
+                        self._parse_user_info_token()
                         updated = True
                     if data.get("leagues_token") and not self.leagues_token:
                         self.leagues_token = data["leagues_token"]
@@ -3114,6 +3183,9 @@ def run_single_match_spin_out(
         log_fn(fmt_log(device_id, "Xong trận -> Kiểm tra 500 Token & Quay Banner đã chốt..."))
         time.sleep(4)
         if client.ensure_fresh_token(device_id=device_id, stop_flag=stop_flag, log_fn=log_fn):
+            cur_acc_user, cur_acc_pass = resolve_real_account(
+                client, cur_acc_user, cur_acc_pass, accounts_file=accounts_file
+            )
             banner_name, rewards = run_spin_flow(
                 client,
                 banner_keyword=banner_keyword,
@@ -3132,7 +3204,7 @@ def run_single_match_spin_out(
                 log_fn=log_fn,
             )
             client.unregister_party()
-            log_fn(fmt_log(device_id, f"Đã hoàn tất Chế độ 1 cho acc {cur_acc_user or client.puuid[:8]}."))
+            log_fn(fmt_log(device_id, f"Đã hoàn tất Chế độ 1 cho acc {cur_acc_user or client.display_account()}."))
 
         if not auto_switch_acc:
             return
@@ -3191,7 +3263,22 @@ def run_single_match_spin_out(
                 logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
                 continue
             client = new_client
-            log_fn(fmt_log(device_id, f"[CĐ1 ĐỔI ACC] Đã sang acc {cur_acc_user} ({client.puuid[:8]}...) -> bắt đầu cày 1 trận & quay!"))
+            real_u, real_p = resolve_real_account(client, nxt_user, nxt_pass, accounts_file=accounts_file)
+            if client.username and client.username.lower() != nxt_user.lower():
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"[CĐ1 ĐỔI ACC] Cảnh báo: game đang đăng nhập acc thật '{client.username}' (khác '{nxt_user}') -> đồng bộ theo đúng '{client.username}'!",
+                    )
+                )
+                release_unused_account(nxt_user)
+            cur_acc_user, cur_acc_pass = real_u, real_p
+            log_fn(
+                fmt_log(
+                    device_id,
+                    f"[CĐ1 ĐỔI ACC] Xác thực acc {cur_acc_user or client.display_account()} ({client.puuid[:8]}...) -> bắt đầu cày 1 trận & quay!",
+                )
+            )
             switched = True
 
 
@@ -3317,12 +3404,19 @@ def run_farm_loop(
       - Neu auto_switch_acc=True: tu dong Dang xuat -> Dang nhap acc 'Thanh cong' tiep theo trong accounts_file -> cay tiep 20 tran.
       - Neu auto_switch_acc=False: moi 10 phut quet lai API xem co acc/tien do moi khong.
     """
-    cur_acc_user, cur_acc_pass = current_account or ("", "")
+    cur_acc_user, cur_acc_pass = resolve_real_account(
+        client,
+        (current_account or ("", ""))[0],
+        (current_account or ("", ""))[1],
+        accounts_file=accounts_file,
+    )
     completed = 0
     api_synced = False
     if has_pengu_template():
         client.replay_skip_pengu(log_fn=log_fn)
     p20 = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
+    cur_acc_user, cur_acc_pass = resolve_real_account(client, cur_acc_user, cur_acc_pass, accounts_file=accounts_file)
+    acc_tag = f" [{cur_acc_user}]" if cur_acc_user else ""
     if p20 is not None:
         cur, goal = p20
         completed = cur
@@ -3331,11 +3425,11 @@ def run_farm_loop(
         log_fn(
             fmt_log(
                 device_id,
-                f"CHẾ ĐỘ 2: Đọc từ game hiện có {cur}/{goal} trận Tri Ân -> tự chạy tiếp {remaining} trận (mục tiêu {max_matches}).",
+                f"CHẾ ĐỘ 2{acc_tag}: Đọc từ game hiện có {cur}/{goal} trận Tri Ân -> tự chạy tiếp {remaining} trận (mục tiêu {max_matches}).",
             )
         )
     else:
-        log_fn(fmt_log(device_id, f"CHẾ ĐỘ 2: Cày {max_matches} trận hợp lệ -> Dừng"))
+        log_fn(fmt_log(device_id, f"CHẾ ĐỘ 2{acc_tag}: Cày {max_matches} trận hợp lệ -> Dừng"))
 
     while True:
         while completed < max_matches:
@@ -3344,12 +3438,13 @@ def run_farm_loop(
                 return
             prev_loop_puuid = client.puuid
             if client.refresh_from_disk() and client.puuid and client.puuid != prev_loop_puuid:
+                cur_acc_user, cur_acc_pass = resolve_real_account(client, "", "", accounts_file=accounts_file)
                 if has_pengu_template():
                     client.replay_skip_pengu(log_fn=log_fn)
                 p_sw = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
                 if p_sw is not None:
                     completed = p_sw[0]
-                    log_fn(fmt_log(device_id, f"Phát hiện đổi sang acc mới ({client.puuid[:8]}...) -> Tri Ân {p_sw[0]}/{p_sw[1]}!"))
+                    log_fn(fmt_log(device_id, f"Phát hiện đổi sang acc mới {cur_acc_user or client.display_account()} ({client.puuid[:8]}...) -> Tri Ân {p_sw[0]}/{p_sw[1]}!"))
                     if completed >= max_matches:
                         break
             label = f"{completed + 1}/{max_matches}"
@@ -3373,6 +3468,7 @@ def run_farm_loop(
             # Kiem tra tien do thuc te tu server Riot sau tran (quet lai token neu chua co)
             time.sleep(4)
             client.refresh_from_disk()
+            cur_acc_user, cur_acc_pass = resolve_real_account(client, cur_acc_user, cur_acc_pass, accounts_file=accounts_file)
             after_api = read_play20_progress_auto(client, device_id=device_id, trigger_ui_if_missing=True, log_fn=log_fn)
             prev_cur = before_api[0] if before_api is not None else completed
             if ok and after_api is not None and after_api[0] <= prev_cur:
@@ -3386,33 +3482,35 @@ def run_farm_loop(
                         after_api = retry_api
                         if after_api[0] > prev_cur:
                             break
+            acc_lbl = f"[{cur_acc_user}] " if cur_acc_user else ""
             if after_api is not None:
                 api_synced = True
                 cur, goal = after_api
                 completed = cur
                 if cur > prev_cur:
-                    log_fn(fmt_log(device_id, f"Game đã cộng trận hợp lệ -> tiến độ Tri Ân: {cur}/{goal} (mục tiêu {max_matches})!"))
+                    log_fn(fmt_log(device_id, f"{acc_lbl}Game đã cộng trận hợp lệ -> tiến độ Tri Ân: {cur}/{goal} (mục tiêu {max_matches})!"))
                 else:
                     log_fn(
                         fmt_log(
                             device_id,
-                            f"Game CHƯA cộng tiến độ ({cur}/{goal}, có thể AFK/quá 15p) -> KHÔNG tính, tự tìm trận bù!",
+                            f"{acc_lbl}Game CHƯA cộng tiến độ ({cur}/{goal}, có thể AFK/quá 15p) -> KHÔNG tính, tự tìm trận bù!",
                         )
                     )
             else:
                 if ok:
                     completed += 1
-                    log_fn(fmt_log(device_id, f"Hoàn tất trận hợp lệ {completed}/{max_matches}!"))
+                    log_fn(fmt_log(device_id, f"{acc_lbl}Hoàn tất trận hợp lệ {completed}/{max_matches}!"))
                 else:
                     log_fn(
                         fmt_log(
                             device_id,
-                            f"Trận chưa đạt điều kiện (quá 15p hoặc chưa mua tướng/XP & đầu hàng) -> KHÔNG tính, giữ {completed}/{max_matches} và tìm trận mới!",
+                            f"{acc_lbl}Trận chưa đạt điều kiện (quá 15p hoặc chưa mua tướng/XP & đầu hàng) -> KHÔNG tính, giữ {completed}/{max_matches} và tìm trận mới!",
                         )
                     )
             time.sleep(3)
 
-        # Da du max_matches (20/20): luu acc xong ra file rieng
+        # Da du max_matches (20/20): doi chieu lai dung ten acc that tu user_info_token truoc khi luu!
+        cur_acc_user, cur_acc_pass = resolve_real_account(client, cur_acc_user, cur_acc_pass, accounts_file=accounts_file)
         save_completed_20_account(
             cur_acc_user,
             cur_acc_pass,
@@ -3484,11 +3582,21 @@ def run_farm_loop(
                     logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
                     continue
                 client = new_client
+                real_u, real_p = resolve_real_account(client, nxt_user, nxt_pass, accounts_file=accounts_file)
+                if client.username and client.username.lower() != nxt_user.lower():
+                    log_fn(
+                        fmt_log(
+                            device_id,
+                            f"[ĐỔI ACC] Cảnh báo: game đang chạy acc thật '{client.username}' (khác '{nxt_user}') -> đồng bộ lưu theo đúng '{client.username}'!",
+                        )
+                    )
+                    release_unused_account(nxt_user)
+                cur_acc_user, cur_acc_pass = real_u, real_p
                 completed = p20_new[0] if p20_new is not None else 0
                 log_fn(
                     fmt_log(
                         device_id,
-                        f"[ĐỔI ACC] Đã sang acc {cur_acc_user} ({client.puuid[:8]}...) -> Tri Ân {completed}/{max_matches}, bắt đầu cày tiếp!",
+                        f"[ĐỔI ACC] Xác thực khớp acc {cur_acc_user or client.display_account()} (RiotID={client.riot_id or cur_acc_user}, PUUID={client.puuid[:8]}...) -> Tri Ân {completed}/{max_matches}, bắt đầu cày tiếp!",
                     )
                 )
                 switched = True
