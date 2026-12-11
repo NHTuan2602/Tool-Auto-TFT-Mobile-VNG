@@ -452,8 +452,8 @@ def adb_clear_input_field(device_id: str, max_chars: int = 32):
         pass
 
 
-def detect_wrong_credentials_banner(screen) -> bool:
-    """Phat hien thong bao mau tim 'Ten tai khoan hoac mat khau cua ban co the khong dung' tren form Riot."""
+def is_riot_login_webview(screen) -> bool:
+    """Nhan dien dung cua so WebView dang nhap nen trang cua Riot (tranh nhan nham Home LD / sanh game)."""
     if screen is None or screen.size == 0:
         return False
     try:
@@ -461,12 +461,32 @@ def detect_wrong_credentials_banner(screen) -> bool:
         top_bg = screen[int(h * 0.04):int(h * 0.14), int(w * 0.45):int(w * 0.80)]
         if top_bg.size == 0 or float(np.mean(top_bg)) < 200.0:
             return False
+        left_bg = screen[int(h * 0.25):int(h * 0.55), int(w * 0.03):int(w * 0.12)]
+        return left_bg.size > 0 and float(np.mean(left_bg)) >= 190.0
+    except Exception:
+        return False
+
+
+def detect_wrong_credentials_banner(screen) -> bool:
+    """Phat hien thong bao mau tim 'Ten tai khoan hoac mat khau cua ban co the khong dung' tren form Riot."""
+    if not is_riot_login_webview(screen):
+        return False
+    try:
+        h, w = screen.shape[:2]
         roi = screen[int(h * 0.30):int(h * 0.48), int(w * 0.04):int(w * 0.96)]
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
         purple = cv2.inRange(hsv, (130, 85, 110), (165, 255, 255))
         return cv2.countNonZero(purple) >= 450
     except Exception:
         return False
+
+
+def release_unused_account(username: str):
+    """Tra acc ve hang doi neu chua kip nhap ten TK (tranh dot acc khi game crash/treo man hinh)."""
+    if not username:
+        return
+    with FILE_LOCK:
+        USED_ACCS_MEM.discard(username)
 
 
 def pick_next_account(
@@ -562,6 +582,9 @@ def find_login_submit_arrow(screen) -> tuple[int, int] | None:
                 _, max_val, _, max_loc = cv2.minMaxLoc(res)
                 if max_val >= 0.72:
                     return (max_loc[0] + tw // 2, max_loc[1] + th // 2)
+
+    if not is_riot_login_webview(screen):
+        return None
 
     try:
         h, w = screen.shape[:2]
@@ -871,11 +894,28 @@ def login_account(
     saw_login_submit = not require_fresh_login
     logged_in = False
     start_t = time.time()
+    deadline = start_t + 420
+    last_fg_check = 0.0
+    last_login_ui_at = start_t
+    dirty_form_hits = 0
+    stuck_resets = 0
+    unexpected_lobby_hits = 0
 
     try:
-        while time.time() - start_t < 420:
+        while time.time() < deadline:
             if stop_flag and stop_flag():
                 return False
+
+            now_t = time.time()
+            if now_t - last_fg_check >= 10.0:
+                last_fg_check = now_t
+                if not is_tft_foreground(device_id):
+                    log_fn(fmt_log(device_id, "[LOGIN] TFT đang bị thoát ra màn hình chính LD -> tự mở lại game TFT!"))
+                    ensure_tft_foreground(device_id)
+                    dirty_form_hits = 0
+                    time.sleep(6.0)
+                    continue
+
             sc = adb_screencap(device_id)
             if sc is None:
                 time.sleep(1.5)
@@ -887,6 +927,7 @@ def login_account(
 
             if detect_wrong_credentials_banner(sc):
                 wrong_pass_retries += 1
+                last_login_ui_at = time.time()
                 log_fn(
                     fmt_log(
                         device_id,
@@ -901,6 +942,7 @@ def login_account(
                 typed_pass = False
                 submitted_at = 0.0
                 submit_clicks = 0
+                dirty_form_hits = 0
                 continue
 
             stage_now = read_round_stage(sc)
@@ -908,31 +950,54 @@ def login_account(
                 log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Phát hiện trận luyện tập acc mới -> Cài đặt -> Nhảy trận -> ✓!"))
                 skip_tutorial_ui(device_id, client=None, log_fn=log_fn)
                 saw_login_submit = True
+                last_login_ui_at = time.time()
+                deadline = max(deadline, time.time() + 180)
                 time.sleep(5.0)
                 continue
 
             if not is_at_login_screen(sc) and dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
+                last_login_ui_at = time.time()
                 time.sleep(2.0)
                 continue
 
             if not is_at_login_screen(sc):
                 popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
                 if popup:
+                    last_login_ui_at = time.time()
                     if popup == "nut_ket_noi_lai.png":
-                        start_t = time.time()
+                        deadline = max(deadline, time.time() + 300)
                     time.sleep(1.5)
                     continue
 
-            if is_at_lobby(sc) and saw_login_submit:
-                log_fn(fmt_log(device_id, f"[LOGIN] {username} đã vào sảnh thành công (đã qua huấn luyện/Pengu)!"))
-                logged_in = True
-                break
+            if is_at_lobby(sc):
+                if saw_login_submit:
+                    log_fn(fmt_log(device_id, f"[LOGIN] {username} đã vào sảnh thành công (đã qua huấn luyện/Pengu)!"))
+                    logged_in = True
+                    break
+                unexpected_lobby_hits += 1
+                if unexpected_lobby_hits >= 2:
+                    log_fn(
+                        fmt_log(
+                            device_id,
+                            f"[LOGIN] Đang ở trong sảnh acc khác (chưa về màn hình Đăng nhập) -> tự đăng xuất trước khi nhập {username}!",
+                        )
+                    )
+                    logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                    unexpected_lobby_hits = 0
+                    last_login_ui_at = time.time()
+                    dirty_form_hits = 0
+                    time.sleep(2.0)
+                    continue
+                time.sleep(2.0)
+                continue
+            unexpected_lobby_hits = 0
 
             handled_onboarding = False
             for tpl in ("popup_tan_thu.png", "nut_chap_nhan.png", "checkbox_terms.png", "nut_checkbox.png"):
                 pos = find_template(sc, tpl, threshold=0.80)
                 if pos:
                     adb_tap(device_id, *pos)
+                    last_login_ui_at = time.time()
                     time.sleep(1.5)
                     handled_onboarding = True
                     break
@@ -946,14 +1011,18 @@ def login_account(
                 typed_pass = False
                 submitted_at = 0.0
                 submit_clicks = 0
+                dirty_form_hits = 0
+                last_login_ui_at = time.time()
                 time.sleep(2.5)
                 continue
 
             pos_arrow = find_login_submit_arrow(sc)
             if pos_arrow and typed_user and typed_pass:
+                last_login_ui_at = time.time()
                 if submit_clicks == 0 or (time.time() - submitted_at >= 10.0 and submit_clicks < 2):
                     adb_tap(device_id, *pos_arrow)
                     submitted_at = time.time()
+                    deadline = max(deadline, submitted_at + 300)
                     submit_clicks += 1
                     saw_login_submit = True
                     log_fn(
@@ -969,13 +1038,27 @@ def login_account(
                 pos_u = find_template(sc, "input_username.png", threshold=0.75)
                 pos_p = find_template(sc, "input_password.png", threshold=0.75)
 
-                if pos_u is None and pos_p is None and pos_arrow is not None and not is_at_lobby(sc):
-                    log_fn(fmt_log(device_id, "[LOGIN] Form đăng nhập đang dính chữ cũ -> bấm X đóng & mở lại form trống..."))
-                    adb_tap(device_id, *POS_LOGIN_WEBVIEW_CLOSE)
+                if pos_u is None and pos_p is None and pos_arrow is not None and is_riot_login_webview(sc):
+                    dirty_form_hits += 1
+                    last_login_ui_at = time.time()
+                    if dirty_form_hits <= 3:
+                        log_fn(fmt_log(device_id, "[LOGIN] Form đăng nhập đang dính chữ cũ -> bấm X đóng & mở lại form trống..."))
+                        adb_tap(device_id, *POS_LOGIN_WEBVIEW_CLOSE)
+                    elif dirty_form_hits <= 5:
+                        log_fn(fmt_log(device_id, "[LOGIN] Nút X chưa đóng form -> gửi phím BACK để thoát WebView..."))
+                        adb_keyevent(device_id, 4)
+                    else:
+                        log_fn(fmt_log(device_id, "[LOGIN] Form WebView bị kẹt cứng -> khởi động lại TFT để làm sạch màn hình đăng nhập!"))
+                        relaunch_tft_process(device_id)
+                        dirty_form_hits = 0
+                        time.sleep(10.0)
+                        continue
                     time.sleep(2.5)
                     continue
+                dirty_form_hits = 0
 
                 if pos_u and not typed_user:
+                    last_login_ui_at = time.time()
                     adb_tap(device_id, pos_u[0] + 20, pos_u[1] + 10)
                     time.sleep(0.75)
                     adb_clear_input_field(device_id, max_chars=28)
@@ -985,6 +1068,7 @@ def login_account(
                     time.sleep(0.6)
 
                 if pos_p and not typed_pass:
+                    last_login_ui_at = time.time()
                     adb_tap(device_id, pos_p[0] + 20, pos_p[1] + 10)
                     time.sleep(0.75)
                     adb_clear_input_field(device_id, max_chars=28)
@@ -1002,8 +1086,10 @@ def login_account(
                     if pos_arrow2:
                         adb_tap(device_id, *pos_arrow2)
                         submitted_at = time.time()
+                        deadline = max(deadline, submitted_at + 300)
                         submit_clicks = 1
                         saw_login_submit = True
+                        last_login_ui_at = submitted_at
                         log_fn(
                             fmt_log(
                                 device_id,
@@ -1013,9 +1099,35 @@ def login_account(
                         time.sleep(3.5)
                         continue
 
+                if not typed_user and not typed_pass and (time.time() - last_login_ui_at > 45):
+                    stuck_resets += 1
+                    last_login_ui_at = time.time()
+                    if stuck_resets == 1:
+                        if is_riot_login_webview(sc):
+                            log_fn(fmt_log(device_id, "[LOGIN] Màn hình WebView cũ treo >45s chưa thấy ô nhập -> bấm X + BACK để reset form!"))
+                            adb_tap(device_id, *POS_LOGIN_WEBVIEW_CLOSE)
+                            time.sleep(1.0)
+                            adb_keyevent(device_id, 4)
+                        else:
+                            log_fn(fmt_log(device_id, "[LOGIN] Quá 45s chưa thấy nút Đăng nhập -> đưa TFT lên màn hình chính..."))
+                            ensure_tft_foreground(device_id)
+                        time.sleep(3.0)
+                        continue
+                    elif stuck_resets == 2:
+                        log_fn(fmt_log(device_id, "[LOGIN] Quá 90s chưa vào được form đăng nhập -> khởi động lại TFT (tắt Proxy ':0')!"))
+                        relaunch_tft_process(device_id)
+                        time.sleep(12.0)
+                        continue
+                    else:
+                        log_fn(fmt_log(device_id, f"[LOGIN] Không mở được màn hình đăng nhập sau khi reset TFT -> dừng thử {username}."))
+                        return False
+
             time.sleep(2.0)
     finally:
         dev_lock.release()
+        if not logged_in and not typed_user:
+            release_unused_account(username)
+            log_fn(fmt_log(device_id, f"[LOGIN] Chưa kịp điền {username} -> trả lại hàng đợi để không bỏ phí acc."))
         if not logged_in and saved_proxy and not is_proxy_direct_cooldown(device_id):
             ensure_system_ca_cert(device_id, log_fn=log_fn)
             set_device_proxy(device_id, saved_proxy)
@@ -1547,6 +1659,68 @@ def restart_tft_game(
     finally:
         if not allow_login_recovery:
             RECOVERING_DEVICES.discard(device_id)
+
+
+def adb_keyevent(device_id: str, keycode: int):
+    try:
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", "input", "keyevent", str(keycode)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def is_tft_foreground(device_id: str) -> bool:
+    """Kiem tra TFT (hoac WebView dang nhap / bang ANR cua TFT) co dang o foreground khong."""
+    try:
+        res = subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", "dumpsys", "window"],
+            capture_output=True,
+            text=True,
+            creationflags=NO_WINDOW,
+            timeout=8,
+        )
+        txt = res.stdout or ""
+        focus_line = ""
+        app_line = ""
+        for line in txt.splitlines():
+            if "mCurrentFocus=" in line:
+                focus_line = line
+            elif "mFocusedApp=" in line:
+                app_line = line
+        if not focus_line and not app_line:
+            return True
+        low_f = focus_line.lower()
+        low_a = app_line.lower()
+        if "launcher" in low_f:
+            return False
+        for tok in ("teamfighttactics", "riotgames", "chrome", "webview", "application not responding"):
+            if tok in low_f or tok in low_a:
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def relaunch_tft_process(device_id: str):
+    """Force-stop va mo lai TFT (giu nguyen trang thai proxy hien tai)."""
+    pkg = "com.riotgames.league.teamfighttacticsvn"
+    try:
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", "am", "force-stop", pkg],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=15,
+        )
+    except Exception:
+        pass
+    time.sleep(2.0)
+    ensure_tft_foreground(device_id)
 
 
 def ensure_tft_foreground(device_id: str):
