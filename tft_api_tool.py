@@ -147,8 +147,24 @@ POPUP_TEMPLATES = (
     ("pengu_tiep_tuc.png", 0.78),
     ("nut_tiep_tuc.png", 0.80),
     ("popup_nhan_qua.png", 0.80),
-    ("xpengumoitao.png", 0.70),
     ("pengu_bo_qua.png", 0.76),
+)
+
+QUEUE_SAFE_POPUPS = {
+    "nut_doi_anr.png",
+    "nut_dong_ung_dung.png",
+    "nut_ok_opengl.png",
+    "nut_ket_noi_lai.png",
+    "tich.png",
+}
+
+LDCONSOLE_PATHS = (
+    r"E:\LDPlayer\ldconsole.exe",
+    r"E:\LDPlayer\LDPlayer9\ldconsole.exe",
+    r"D:\LDPlayer\ldconsole.exe",
+    r"D:\LDPlayer\LDPlayer9\ldconsole.exe",
+    r"C:\LDPlayer\ldconsole.exe",
+    r"C:\LDPlayer\LDPlayer9\ldconsole.exe",
 )
 
 READY_START_TEMPLATES = ("nut_bat_dau.png", "nut_san_sang.png")
@@ -169,6 +185,9 @@ DEVICE_PROXY_MAP: dict[str, str] = {}
 PROXY_DIRECT_UNTIL: dict[str, float] = {}
 PROXY_ENSURE_CALLBACK = None
 RECOVERING_DEVICES: set[str] = set()
+REBOOTING_DEVICES: set[str] = set()
+DEVICE_CRASH_TIMESTAMPS: dict[str, list[float]] = {}
+DEVICE_ANR_TIMESTAMPS: dict[str, list[float]] = {}
 CERT_CHECKED_DEVICES: set[str] = set()
 DEVICE_LOGIN_LOCKS: dict[str, threading.Lock] = {}
 DEVICE_LOGIN_LOCKS_GUARD = threading.Lock()
@@ -765,10 +784,11 @@ def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> st
     """Tu dong thoat Hanh trinh Pengu bang UI: pengu_tiep_tuc -> pengu_skip_icon -> pengu_bo_qua -> tich (✓) -> xpengumoitao (X)."""
     if screen is None:
         return None
+    # KHONG bam xpengumoitao.png neu tren man hinh dang co nut tich.png hoac nut o nua duoi man hinh (tranh bam nham nut X Huy tim tran!)
     has_tich = find_template(screen, "tich.png", threshold=0.70) is not None
     if not has_tich:
-        pos_x = find_template(screen, "xpengumoitao.png", threshold=0.74)
-        if pos_x:
+        pos_x = find_template(screen, "xpengumoitao.png", threshold=0.80)
+        if pos_x and pos_x[1] < int(screen.shape[0] * 0.50):
             log_fn(fmt_log(device_id, "[PENGU] Bấm dấu X (xpengumoitao.png) tắt popup để hiện sảnh..."))
             adb_tap(device_id, *pos_x)
             time.sleep(1.5)
@@ -796,8 +816,8 @@ def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> st
                 if p_ok2:
                     adb_tap(device_id, *p_ok2)
                 continue
-            pos_x2 = find_template(sc_x, "xpengumoitao.png", threshold=0.74)
-            if pos_x2:
+            pos_x2 = find_template(sc_x, "xpengumoitao.png", threshold=0.80)
+            if pos_x2 and pos_x2[1] < int(sc_x.shape[0] * 0.50):
                 log_fn(fmt_log(device_id, "[PENGU] Tắt popup sau skip bằng xpengumoitao.png để hiện sảnh..."))
                 adb_tap(device_id, *pos_x2)
                 time.sleep(1.5)
@@ -1334,12 +1354,184 @@ def find_da_hieu_ocr(screen) -> tuple[int, int] | None:
     return None
 
 
-def dismiss_known_popup(device_id: str, screen, log_fn=print, stop_flag=None) -> str | None:
-    """Tu dong bam cac popup he thong / cap nhat (tich.png) truoc khi thao tac sanh (da bo nut DA HIEU)."""
+def _get_ld_index_from_device_id(device_id: str) -> int | None:
+    m = re.fullmatch(r"emulator-(\d+)", device_id.strip())
+    if m:
+        port = int(m.group(1))
+        if port >= 5554 and (port - 5554) % 2 == 0:
+            return (port - 5554) // 2
+    m2 = re.fullmatch(r"127\.0\.0\.1:(\d+)", device_id.strip())
+    if m2:
+        port = int(m2.group(1))
+        if port >= 5555 and (port - 5555) % 2 == 0:
+            return (port - 5555) // 2
+    return None
+
+
+def _find_ldconsole_for_index(idx: int | None) -> str | None:
+    cands = []
+    adb_dir = os.path.dirname(ADB_EXEC)
+    if adb_dir:
+        cands.append(os.path.join(adb_dir, "ldconsole.exe"))
+    cands.extend(LDCONSOLE_PATHS)
+    seen = set()
+    existing = []
+    for p in cands:
+        norm = os.path.normcase(os.path.abspath(p))
+        if norm not in seen and os.path.exists(p):
+            seen.add(norm)
+            existing.append(p)
+    if not existing:
+        return None
+    if idx is None:
+        return existing[0]
+
+    fallback = None
+    for exe in existing:
+        try:
+            res = subprocess.run(
+                [exe, "list2"],
+                capture_output=True,
+                text=True,
+                creationflags=NO_WINDOW,
+                timeout=8,
+            )
+            for line in (res.stdout or "").splitlines():
+                cols = [c.strip() for c in line.split(",")]
+                if len(cols) >= 5 and cols[0] == str(idx):
+                    if cols[4] == "1":
+                        return exe
+                    if len(cols) >= 9 and cols[7] == "1280" and cols[8] == "720":
+                        fallback = exe
+                    elif fallback is None:
+                        fallback = exe
+        except Exception:
+            continue
+    return fallback or existing[0]
+
+
+def reboot_emulator_and_relaunch_tft(
+    device_id: str,
+    stop_flag=None,
+    log_fn=print,
+) -> bool:
+    """Reset han gia lap LDPlayer khi bi loi 'Ung dung da dung' / ANR lien tuc,
+    doi boot xong, cai lai Cert + Proxy, va tu mo lai game TFT.
+    """
+    if device_id in REBOOTING_DEVICES:
+        return False
+    REBOOTING_DEVICES.add(device_id)
+    DEVICE_CRASH_TIMESTAMPS.pop(device_id, None)
+    DEVICE_ANR_TIMESTAMPS.pop(device_id, None)
+    try:
+        idx = _get_ld_index_from_device_id(device_id)
+        ldc = _find_ldconsole_for_index(idx)
+        if ldc and idx is not None:
+            log_fn(
+                fmt_log(
+                    device_id,
+                    f"[REBOOT LD] Lỗi 'Ứng dụng đã dừng' / ANR liên tục -> đang RESET GIẢ LẬP index={idx} ({os.path.basename(os.path.dirname(ldc))})...",
+                )
+            )
+            try:
+                subprocess.run(
+                    [ldc, "reboot", "--index", str(idx)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=NO_WINDOW,
+                    timeout=20,
+                )
+            except Exception as e:
+                log_fn(fmt_log(device_id, f"[REBOOT LD] Lỗi gọi ldconsole reboot ({e}) -> chuyển sang adb reboot..."))
+                subprocess.run(
+                    [ADB_EXEC, "-s", device_id, "reboot"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=NO_WINDOW,
+                    timeout=15,
+                )
+        else:
+            log_fn(fmt_log(device_id, "[REBOOT LD] Lỗi 'Ứng dụng đã dừng' / ANR liên tục -> đang gửi adb reboot giả lập..."))
+            try:
+                subprocess.run(
+                    [ADB_EXEC, "-s", device_id, "reboot"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=NO_WINDOW,
+                    timeout=15,
+                )
+            except Exception:
+                pass
+
+        for _ in range(15):
+            if stop_flag and stop_flag():
+                return False
+            time.sleep(1)
+
+        boot_ok = False
+        boot_start = time.time()
+        while time.time() - boot_start < 180:
+            if stop_flag and stop_flag():
+                return False
+            try:
+                st = subprocess.run(
+                    [ADB_EXEC, "-s", device_id, "shell", "getprop", "sys.boot_completed"],
+                    capture_output=True,
+                    text=True,
+                    creationflags=NO_WINDOW,
+                    timeout=8,
+                )
+                if st.returncode == 0 and (st.stdout or "").strip() == "1":
+                    boot_ok = True
+                    break
+            except Exception:
+                pass
+            time.sleep(3)
+
+        if not boot_ok:
+            log_fn(fmt_log(device_id, "[REBOOT LD] Quá 3 phút chưa thấy giả lập boot xong!"))
+            return False
+
+        for _ in range(8):
+            if stop_flag and stop_flag():
+                return False
+            time.sleep(1)
+
+        CERT_CHECKED_DEVICES.discard(device_id)
+        clear_proxy_direct_cooldown(device_id)
+        disable_anr_dialog(device_id)
+        if PROXY_ENSURE_CALLBACK is not None:
+            try:
+                PROXY_ENSURE_CALLBACK(device_id, force_restart=False)
+            except Exception:
+                pass
+        ensure_system_ca_cert(device_id, log_fn=log_fn, force=True)
+        saved_proxy = DEVICE_PROXY_MAP.get(device_id)
+        if saved_proxy and is_proxy_reachable(saved_proxy):
+            set_device_proxy(device_id, saved_proxy)
+
+        log_fn(fmt_log(device_id, "[REBOOT LD] Giả lập đã khởi động xong -> tự mở lại game TFT!"))
+        restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn, allow_login_recovery=True)
+        return True
+    finally:
+        REBOOTING_DEVICES.discard(device_id)
+
+
+def dismiss_known_popup(
+    device_id: str,
+    screen,
+    log_fn=print,
+    stop_flag=None,
+    in_queue: bool = False,
+) -> str | None:
+    """Tu dong bam cac popup he thong / cap nhat (tich.png) truoc khi thao tac sanh.
+    - in_queue=True: chi xu ly popup he thong/crash/ket noi lai, KHONG bam bat ky nut X/popup nao trong hang cho!
+    - Tu dong RESET GIA LAP (reboot LDPlayer) neu 'Ung dung da dung' lap >=3 lan hoac ANR+Crash >=8 lan trong 3-4 phut!
+    """
     if screen is None:
         return None
     for tpl, thr in POPUP_TEMPLATES:
-        if tpl == "xpengumoitao.png" and find_template(screen, "tich.png", threshold=0.70):
+        if in_queue and tpl not in QUEUE_SAFE_POPUPS:
             continue
         pos = find_template(screen, tpl, threshold=thr)
         if pos:
@@ -1357,12 +1549,40 @@ def dismiss_known_popup(device_id: str, screen, log_fn=print, stop_flag=None) ->
                 adb_tap(device_id, *pos)
                 return tpl
             adb_tap(device_id, *pos)
+            now_t = time.time()
             if tpl == "nut_doi_anr.png":
                 log_fn(fmt_log(device_id, "Phát hiện bảng Không phản hồi (ANR) -> bấm Đợi..."))
+                anrs = [t for t in DEVICE_ANR_TIMESTAMPS.get(device_id, []) if now_t - t <= 240]
+                anrs.append(now_t)
+                DEVICE_ANR_TIMESTAMPS[device_id] = anrs
+                crashes = [t for t in DEVICE_CRASH_TIMESTAMPS.get(device_id, []) if now_t - t <= 180]
+                if len(anrs) + len(crashes) >= 8 and device_id not in REBOOTING_DEVICES:
+                    log_fn(fmt_log(device_id, f"[REBOOT LD] ANR/Crash lặp {len(anrs) + len(crashes)} lần liên tục -> tự reset giả lập!"))
+                    reboot_emulator_and_relaunch_tft(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                    return "rebooted_emulator"
             elif tpl == "nut_dong_ung_dung.png":
-                log_fn(fmt_log(device_id, "Phát hiện 'Ứng dụng đã dừng' -> đóng bảng & tự mở lại TFT..."))
+                crashes = [t for t in DEVICE_CRASH_TIMESTAMPS.get(device_id, []) if now_t - t <= 180]
+                crashes.append(now_t)
+                DEVICE_CRASH_TIMESTAMPS[device_id] = crashes
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"Phát hiện 'Ứng dụng đã dừng' (lần {len(crashes)}/3 trong 3 phút) -> đóng bảng & tự mở lại TFT...",
+                    )
+                )
+                if len(crashes) >= 3 and device_id not in REBOOTING_DEVICES:
+                    reboot_emulator_and_relaunch_tft(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                    return "rebooted_emulator"
                 time.sleep(1.5)
                 ensure_tft_foreground(device_id)
+            elif tpl == "nut_ok_opengl.png":
+                crashes = [t for t in DEVICE_CRASH_TIMESTAMPS.get(device_id, []) if now_t - t <= 180]
+                crashes.append(now_t)
+                DEVICE_CRASH_TIMESTAMPS[device_id] = crashes
+                log_fn(fmt_log(device_id, f"Phát hiện lỗi OpenGL ({len(crashes)}/3) -> bấm OK..."))
+                if len(crashes) >= 3 and device_id not in REBOOTING_DEVICES:
+                    reboot_emulator_and_relaunch_tft(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                    return "rebooted_emulator"
             elif tpl in ("nut_bo_qua.png", "pengu_bo_qua.png"):
                 log_fn(fmt_log(device_id, "Phát hiện 'BỎ QUA HÀNH TRÌNH PENGU?' -> bấm BỎ QUA + xác nhận ✓..."))
                 time.sleep(1.4)
@@ -2802,6 +3022,10 @@ def play_match_until_gg(
             return False
 
         screen = adb_screencap(device_id)
+        if find_template(screen, "nut_dong_ung_dung.png"):
+            dismiss_known_popup(device_id, screen, log_fn=log_fn, stop_flag=stop_flag)
+            time.sleep(2)
+            continue
         if find_template(screen, "nut_doi_anr.png"):
             anr_hits += 1
             if anr_hits >= 5:
@@ -2809,7 +3033,7 @@ def play_match_until_gg(
                 anr_hits = 0
                 restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
                 continue
-            dismiss_known_popup(device_id, screen, log_fn=log_fn)
+            dismiss_known_popup(device_id, screen, log_fn=log_fn, stop_flag=stop_flag)
             time.sleep(2)
             continue
         anr_hits = 0
@@ -3058,7 +3282,7 @@ def queue_and_enter_match(
                     continue
                 adb_tap(device_id, *pos_bd)
                 started_queue = True
-                time.sleep(2.5)
+                time.sleep(3.5)
                 sc2 = adb_screencap(device_id)
                 if not find_ready_or_start_button(sc2):
                     break
@@ -3102,7 +3326,11 @@ def queue_and_enter_match(
                 time.sleep(0.8)
                 continue
 
-            if dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag):
+            q_popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag, in_queue=True)
+            if q_popup:
+                if q_popup == "rebooted_emulator":
+                    started_queue = False
+                    break
                 time.sleep(1.2)
                 continue
 
@@ -3124,14 +3352,20 @@ def queue_and_enter_match(
                 log_fn(fmt_log(device_id, f"[{match_label}] Chấp nhận trận quá 75s chưa vào -> tắt game mở lại!"))
                 break
 
-            # If still sitting on BẮT ĐẦU/SẴN SÀNG after 10s, tap it again
-            if not accepted_logged and (time.time() - wait_start) > 10 and q_tick % 4 == 0:
-                pos_bd = find_ready_or_start_button(sc)
+            # Chi bam lai BAT DAU neu khop chat (>=0.85) de tranh bam nham nut X Huy tim tran khi may lag
+            if not accepted_logged and (time.time() - wait_start) > 12 and q_tick % 6 == 0:
+                pos_bd = None
+                for tpl_bd in READY_START_TEMPLATES:
+                    pos_bd = find_template(sc, tpl_bd, threshold=0.85)
+                    if pos_bd:
+                        break
                 if pos_bd:
                     adb_tap(device_id, *pos_bd)
-                    time.sleep(1.2)
+                    time.sleep(3.0)
             time.sleep(0.6 if not accepted_logged else 1.5)
 
+        if not started_queue:
+            continue
         log_fn(fmt_log(device_id, f"[{match_label}] Hết thời gian chờ / kẹt tìm trận -> tắt game mở lại!"))
         restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
     return False
