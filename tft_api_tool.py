@@ -857,6 +857,35 @@ def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> st
     return None
 
 
+def try_open_pengu_banner_and_skip(device_id: str, screen, log_fn=print) -> bool:
+    """Khi gap truc trac chua skip duoc Pengu -> bam anh hanhtrinhpengu.png de mo lai man hinh Pengu va bam nut skip."""
+    pos_hp = find_template(screen, "hanhtrinhpengu.png", threshold=0.75)
+    if not pos_hp:
+        return False
+    log_fn(fmt_log(device_id, "[PENGU] Gặp trục trặc -> bấm hanhtrinhpengu.png để mở lại & bấm nút Bỏ qua Pengu..."))
+    adb_tap(device_id, *pos_hp)
+    time.sleep(2.5)
+    did_skip = False
+    for _ in range(6):
+        sc2 = adb_screencap(device_id)
+        if sc2 is None:
+            time.sleep(1.0)
+            continue
+        res = dismiss_pengu_journey_if_present(device_id, sc2, log_fn=log_fn)
+        if res:
+            did_skip = True
+            time.sleep(2.0)
+            continue
+        if did_skip and is_at_lobby(sc2):
+            break
+        if not did_skip:
+            adb_tap(device_id, *POS_TRO_VE)
+            time.sleep(1.5)
+            break
+        time.sleep(1.5)
+    return did_skip
+
+
 def logout_current_account(device_id: str, stop_flag=None, log_fn=print) -> bool:
     """Dang xuat acc hien tai bang nut caidatsanh.png (hoac toa do banh rang sanh) -> nut_dang_xuat.png."""
     log_fn(fmt_log(device_id, "[ĐỔI ACC] Đang đăng xuất tài khoản hiện tại (caidatsanh -> Đăng xuất)..."))
@@ -961,6 +990,8 @@ def login_account(
     dirty_form_hits = 0
     stuck_resets = 0
     unexpected_lobby_hits = 0
+    exited_tutorial = False
+    pengu_banner_tried = False
 
     try:
         while time.time() < deadline:
@@ -1007,19 +1038,44 @@ def login_account(
                 continue
 
             stage_now = read_round_stage(sc)
-            if (stage_now is not None and stage_now <= (1, 3)) or find_template(sc, "nhay_tran.png", threshold=0.75):
-                log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Phát hiện trận luyện tập acc mới -> Cài đặt -> Nhảy trận -> ✓!"))
-                skip_tutorial_ui(device_id, client=None, log_fn=log_fn)
+            in_match_gear = (
+                not is_at_lobby(sc)
+                and not is_at_login_screen(sc)
+                and not is_riot_login_webview(sc)
+                and find_template(sc, "nut_cai_dat.png", threshold=0.76) is not None
+            )
+            if (stage_now is not None and stage_now <= (1, 3)) or find_template(sc, "nhay_tran.png", threshold=0.75) or in_match_gear:
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        "[HUẤN LUYỆN] Phát hiện đang trong trận (vòng 1-2 / thấy nút Cài đặt) -> vào Cài đặt kiểm tra NHẢY TRẬN -> ✓!",
+                    )
+                )
+                if check_and_skip_tutorial_if_nhay_tran(device_id, client=None, log_fn=log_fn):
+                    saw_login_submit = True
+                    exited_tutorial = True
+                    last_login_ui_at = time.time()
+                    deadline = max(deadline, time.time() + 180)
+                    time.sleep(5.0)
+                    continue
                 saw_login_submit = True
                 last_login_ui_at = time.time()
                 deadline = max(deadline, time.time() + 180)
-                time.sleep(5.0)
+                time.sleep(3.0)
                 continue
 
             if not is_at_login_screen(sc) and dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
                 last_login_ui_at = time.time()
                 time.sleep(2.0)
                 continue
+
+            if not is_at_login_screen(sc) and exited_tutorial and not pengu_banner_tried:
+                if find_template(sc, "hanhtrinhpengu.png", threshold=0.75):
+                    pengu_banner_tried = True
+                    last_login_ui_at = time.time()
+                    try_open_pengu_banner_and_skip(device_id, sc, log_fn=log_fn)
+                    time.sleep(2.0)
+                    continue
 
             if not is_at_login_screen(sc):
                 popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
@@ -1032,6 +1088,11 @@ def login_account(
 
             if is_at_lobby(sc):
                 if saw_login_submit:
+                    if exited_tutorial and not pengu_banner_tried and find_template(sc, "hanhtrinhpengu.png", threshold=0.75):
+                        pengu_banner_tried = True
+                        try_open_pengu_banner_and_skip(device_id, sc, log_fn=log_fn)
+                        time.sleep(2.0)
+                        continue
                     log_fn(fmt_log(device_id, f"[LOGIN] {username} đã vào sảnh thành công (đã qua huấn luyện/Pengu)!"))
                     logged_in = True
                     break
@@ -1656,7 +1717,7 @@ def recover_login_error_with_login_mode(
                 if stop_flag and stop_flag():
                     return False
                 sc = adb_screencap(device_id)
-                if is_at_lobby(sc) or read_round_stage(sc) is not None:
+                if is_at_lobby(sc) or is_in_match_by_ui(sc):
                     recovered = True
                     log_fn(fmt_log(device_id, "Đã vào sảnh/trận bằng Chế độ Đăng nhập (Proxy TẮT)!"))
                     break
@@ -1804,6 +1865,19 @@ def is_at_lobby(screen) -> bool:
     return False
 
 
+def is_in_match_by_ui(screen) -> bool:
+    """Nhan dien dang trong tran/huan luyen ke ca khi OCR bo sot so vong 1-2:
+    nut_cai_dat.png (banh rang vien vang tron) CHI co trong ban co/tran dau, KHONG co o sanh hay man login.
+    """
+    if screen is None or is_at_lobby(screen) or is_riot_login_webview(screen):
+        return False
+    return (
+        read_round_stage(screen) is not None
+        or find_template(screen, "nut_cai_dat.png", threshold=0.76) is not None
+        or find_template(screen, "nhay_tran.png", threshold=0.75) is not None
+    )
+
+
 def restart_tft_game(
     device_id: str,
     stop_flag=None,
@@ -1912,7 +1986,7 @@ def restart_tft_game(
                     time.sleep(2.0)
                 continue
             anr_hits = 0
-            if is_at_lobby(sc) or read_round_stage(sc) is not None:
+            if is_at_lobby(sc) or is_in_match_by_ui(sc):
                 log_fn(fmt_log(device_id, "Game đã khởi động lại xong."))
                 return True
             time.sleep(2.5)
@@ -3113,8 +3187,15 @@ def play_match_until_gg(
                 last_stage_changed_at = time.time()
                 continue
 
-            # Neu vong 1-2 dung yen qua 35s (chua qua 1-3) -> mo Cai dat kiem tra nut NHAY TRAN (Huong dan Pengu)
-            if last_stage == (1, 2) and not tutorial_checked_12 and (time.time() - last_stage_changed_at > 35):
+            # Neu vong 1-2 dung yen qua 35s HOAC OCR khong doc duoc vong nhung thay nut Cai dat trong tran qua 35s -> kiem tra nut NHAY TRAN
+            if not tutorial_checked_12 and (
+                (last_stage == (1, 2) and (time.time() - last_stage_changed_at > 35))
+                or (
+                    last_stage is None
+                    and (time.time() - match_start > 35)
+                    and find_template(screen, "nut_cai_dat.png", threshold=0.75) is not None
+                )
+            ):
                 tutorial_checked_12 = True
                 if check_and_skip_tutorial_if_nhay_tran(device_id, client=client, log_fn=log_fn):
                     log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Đã nhảy trận hướng dẫn Pengu -> thoát về sảnh (không tính trận)!"))
@@ -3190,6 +3271,7 @@ def queue_and_enter_match(
         unknown_hits = 0
         choi_stuck_hits = 0
         anr_hits = 0
+        pengu_banner_tried = False
 
         while time.time() - ui_start < ui_timeout:
             if stop_flag and stop_flag():
@@ -3211,8 +3293,14 @@ def queue_and_enter_match(
                 time.sleep(4.0)
                 continue
 
-            # Neu thuc te dang o trong ban co roi thi vao luon play_match_until_gg
-            if not is_at_lobby(sc) and read_round_stage(sc) is not None:
+            # Neu thuc te dang o trong ban co (thay so vong HOAC thay nut Cai dat trong tran nut_cai_dat.png)
+            if is_in_match_by_ui(sc):
+                st_cur = read_round_stage(sc)
+                if st_cur is None or st_cur <= (1, 2):
+                    if check_and_skip_tutorial_if_nhay_tran(device_id, client=client, log_fn=log_fn):
+                        log_fn(fmt_log(device_id, "[HUẤN LUYỆN] Đã nhảy trận hướng dẫn Pengu từ sảnh chờ -> tiếp tục tìm trận!"))
+                        time.sleep(4.0)
+                        continue
                 return True
 
             # Uu tien tat popup he thong / cap nhat (tich.png) / DA HIEU truoc nut CHOI
@@ -3264,6 +3352,11 @@ def queue_and_enter_match(
             if pos_choi:
                 unknown_hits = 0
                 choi_stuck_hits += 1
+                if choi_stuck_hits >= 3 and not pengu_banner_tried and find_template(sc, "hanhtrinhpengu.png", threshold=0.75):
+                    pengu_banner_tried = True
+                    if try_open_pengu_banner_and_skip(device_id, sc, log_fn=log_fn):
+                        choi_stuck_hits = 0
+                        continue
                 adb_tap(device_id, *pos_choi)
                 time.sleep(1.8)
                 if choi_stuck_hits >= 6:
@@ -3288,8 +3381,13 @@ def queue_and_enter_match(
                     break
                 continue
 
-            # No recognized button yet -> bring TFT to foreground if another app took focus
+            # No recognized button yet -> kiem tra hanhtrinhpengu.png hoac dua TFT len foreground
             unknown_hits += 1
+            if unknown_hits == 3 and not pengu_banner_tried and find_template(sc, "hanhtrinhpengu.png", threshold=0.75):
+                pengu_banner_tried = True
+                if try_open_pengu_banner_and_skip(device_id, sc, log_fn=log_fn):
+                    unknown_hits = 0
+                    continue
             if unknown_hits % 3 == 0:
                 ensure_tft_foreground(device_id)
             time.sleep(2.0)
