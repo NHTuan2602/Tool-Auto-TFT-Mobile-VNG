@@ -601,6 +601,14 @@ def save_completed_20_account(
         with open(done_file, "a", encoding="utf-8") as f:
             f.write(f"{u_label} | {password} | {puuid} | {completed}/{max_matches} | {ts}\n")
     log_fn(fmt_log("LƯU ACC", f"Đã lưu acc xong {completed}/{max_matches} vào {os.path.basename(done_file)}: {u_label}"))
+    cred_line = f"{u_label}|{password}" if password else u_label
+    tg_msg = (
+        f"✅ XONG ACC {completed}/{max_matches} TRẬN\n"
+        f"{cred_line}\n"
+        f"PUUID: {puuid}\n"
+        f"Lúc: {ts}"
+    )
+    send_telegram_text(tg_msg, log_fn=log_fn, async_mode=True)
 
 
 def save_completed_mode1_account(
@@ -622,6 +630,15 @@ def save_completed_mode1_account(
         with open(done_file, "a", encoding="utf-8") as f:
             f.write(f"{u_label} | {password} | {puuid} | {banner_name} | {summary} | {ts}\n")
     log_fn(fmt_log("LƯU CĐ1", f"Đã lưu vào {os.path.basename(done_file)}: {u_label} -> {summary}"))
+    cred_line = f"{u_label}|{password}" if password else u_label
+    tg_msg = (
+        f"✅ XONG ACC CHẾ ĐỘ 1\n"
+        f"{cred_line}\n"
+        f"Banner: {banner_name}\n"
+        f"Vật phẩm: {summary}\n"
+        f"Lúc: {ts}"
+    )
+    send_telegram_text(tg_msg, log_fn=log_fn, async_mode=True)
 
 
 def find_login_submit_arrow(screen) -> tuple[int, int] | None:
@@ -2822,6 +2839,48 @@ def save_notify_config(cfg: dict):
     with FILE_LOCK:
         with open(NOTIFY_CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2, ensure_ascii=False)
+
+
+def send_telegram_text(text: str, log_fn=print, async_mode: bool = True) -> bool:
+    """Gui tin nhan text qua Telegram Bot da cau hinh trong notify_config.json (tu tach neu >3800 ky tu)."""
+    if not NOTIFY_ENABLED or not text:
+        return False
+
+    def _send() -> bool:
+        cfg = load_notify_config()
+        tg_token = (cfg.get("telegram_bot_token") or "").strip()
+        tg_chat = str(cfg.get("telegram_chat_id") or "").strip()
+        if not (cfg.get("enable_telegram", True) and tg_token and tg_chat):
+            return False
+        tg_url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
+        chunks = []
+        cur = ""
+        for line in text.splitlines(keepends=True):
+            if len(cur) + len(line) > 3800 and cur:
+                chunks.append(cur)
+                cur = line
+            else:
+                cur += line
+        if cur:
+            chunks.append(cur)
+        ok_all = True
+        for chunk in chunks:
+            try:
+                r_tg = requests.post(tg_url, json={"chat_id": tg_chat, "text": chunk}, timeout=15)
+                if r_tg.status_code != 200:
+                    ok_all = False
+                    log_fn(fmt_log("THÔNG BÁO", f"Lỗi gửi Telegram (HTTP {r_tg.status_code}): {r_tg.text[:160]}"))
+            except Exception as e:
+                ok_all = False
+                log_fn(fmt_log("THÔNG BÁO", f"Lỗi gửi Telegram: {e}"))
+        if ok_all:
+            log_fn(fmt_log("THÔNG BÁO", f"Đã gửi Telegram tới chat_id={tg_chat}!"))
+        return ok_all
+
+    if async_mode:
+        threading.Thread(target=_send, daemon=True).start()
+        return True
+    return _send()
 
 
 def send_rare_notification(
