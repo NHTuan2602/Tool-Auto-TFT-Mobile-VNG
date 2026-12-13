@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import shutil
 import socket
@@ -17,6 +18,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SNIFFER_SCRIPT = os.path.join(APP_DIR, "token_sniffer.py")
+UI_CONFIG_FILE = os.path.join(APP_DIR, "ui_config.json")
 
 
 def find_mitmdump_exe() -> str:
@@ -75,9 +77,72 @@ class TFTHybridApp:
         core.register_proxy_ensure_callback(self._ensure_mitm_for_device)
 
         self._build_ui()
+        self._load_ui_config()
         self._check_environment()
         self.on_scan_adb()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if "--autostart" in sys.argv[1:]:
+            self.root.after(1500, self.on_start)
+
+    def _load_ui_config(self):
+        if not os.path.exists(UI_CONFIG_FILE):
+            return
+        try:
+            with open(UI_CONFIG_FILE, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if not isinstance(cfg, dict):
+                return
+            if cfg.get("devices"):
+                self.devices_var.set(str(cfg["devices"]))
+            if cfg.get("matches"):
+                self.matches_var.set(str(cfg["matches"]))
+            if cfg.get("pass_level"):
+                self.pass_level_var.set(str(cfg["pass_level"]))
+            if cfg.get("mode") in (MODE_ONE, MODE_FARM, MODE_PASS, MODE_SPIN, MODE_CHECK):
+                self.mode_var.set(cfg["mode"])
+            if "auto_login" in cfg:
+                self.auto_login_var.set(bool(cfg["auto_login"]))
+            if "auto_mitm" in cfg:
+                self.auto_mitm_var.set(bool(cfg["auto_mitm"]))
+            if cfg.get("accounts_file"):
+                self.accounts_file_var.set(str(cfg["accounts_file"]))
+            b_lbl = cfg.get("banner_label") or ""
+            b_tup = cfg.get("confirmed_banner_tuple")
+            if b_lbl:
+                vals = list(self.banner_combo.cget("values") or [])
+                if b_lbl not in vals:
+                    vals.append(b_lbl)
+                    self.banner_combo.configure(values=vals)
+                self.banner_combo_var.set(b_lbl)
+                if isinstance(b_tup, list) and len(b_tup) == 3:
+                    self.banner_map[b_lbl] = tuple(b_tup)
+                if cfg.get("banner_confirmed"):
+                    self.banner_confirmed = True
+                    self.confirmed_banner_label = b_lbl
+                    self.confirmed_banner_tuple = tuple(b_tup) if isinstance(b_tup, list) and len(b_tup) == 3 else None
+                    self.banner_status_var.set(f"Banner đã chốt: {b_lbl}")
+                    self.banner_status_lbl.configure(fg="#15803d")
+        except Exception:
+            pass
+
+    def _save_ui_config(self):
+        try:
+            data = {
+                "devices": self.devices_var.get().strip(),
+                "mode": self.mode_var.get(),
+                "matches": self.matches_var.get().strip() or "20",
+                "pass_level": self.pass_level_var.get().strip() or "43",
+                "auto_login": bool(self.auto_login_var.get()),
+                "auto_mitm": bool(self.auto_mitm_var.get()),
+                "accounts_file": self.accounts_file_var.get().strip() or core.FILE_ACCOUNTS,
+                "banner_label": self.confirmed_banner_label or self.banner_combo_var.get(),
+                "banner_confirmed": bool(self.banner_confirmed),
+                "confirmed_banner_tuple": list(self.confirmed_banner_tuple) if self.confirmed_banner_tuple else None,
+            }
+            with open(UI_CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
 
     def _check_environment(self):
         if not shutil.which(core.ADB_EXEC) and not os.path.exists(core.ADB_EXEC):
@@ -298,6 +363,7 @@ class TFTHybridApp:
         self.banner_confirmed = True
         self.banner_status_var.set(f"Banner đã chốt: {sel}")
         self.banner_status_lbl.configure(fg="#15803d")
+        self._save_ui_config()
         self.log(core.fmt_log("KHO BÁU", f"Đã XÁC NHẬN banner quay: {sel}"))
 
     def on_toggle_pengu_record(self):
@@ -765,6 +831,7 @@ class TFTHybridApp:
             )
             return
 
+        self._save_ui_config()
         self.stop_requested = False
         if self.login_mode_on:
             self.login_mode_on = False
@@ -800,6 +867,7 @@ class TFTHybridApp:
                 self.log(core.fmt_log("CẢNH BÁO", "Chưa thấy thiết bị ADB để quét lại."))
                 return
 
+        self._save_ui_config()
         self.stop_requested = False
         if self.login_mode_on:
             self.login_mode_on = False
@@ -1001,6 +1069,7 @@ class TFTHybridApp:
                 self.root.after(0, lambda: self.stop_btn.configure(state=tk.DISABLED))
 
     def on_close(self):
+        self._save_ui_config()
         self.stop_requested = True
         for dev in [d.strip() for d in self.devices_var.get().split(",") if d.strip()]:
             core.set_device_proxy(dev, ":0")

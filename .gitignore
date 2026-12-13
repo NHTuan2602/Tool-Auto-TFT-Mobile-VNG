@@ -23,5 +23,6 @@ pengu_record.flag
 pengu_record_raw.jsonl
 pengu_skip_template.json
 notify_config.json
+ui_config.json
 venv/
 env/
