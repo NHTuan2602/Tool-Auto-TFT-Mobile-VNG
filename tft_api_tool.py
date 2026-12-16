@@ -191,6 +191,7 @@ REBOOTING_DEVICES: set[str] = set()
 DEVICE_CRASH_TIMESTAMPS: dict[str, list[float]] = {}
 DEVICE_ANR_TIMESTAMPS: dict[str, list[float]] = {}
 CERT_CHECKED_DEVICES: set[str] = set()
+VULKAN_CHECKED_DEVICES: set[str] = set()
 DEVICE_LOGIN_LOCKS: dict[str, threading.Lock] = {}
 DEVICE_LOGIN_LOCKS_GUARD = threading.Lock()
 DEVICE_LOGIN_FAIL_STREAK: dict[str, list[str]] = {}
@@ -1039,7 +1040,8 @@ def login_account(
 
             pos_ok_sys = find_template(sc, "nutok.png", threshold=0.80)
             if pos_ok_sys:
-                log_fn(fmt_log(device_id, "[LOGIN] Phát hiện hộp thoại nút OK (nutok.png) -> bấm OK..."))
+                log_fn(fmt_log(device_id, "[LOGIN] Phát hiện hộp thoại nút OK (nutok.png) -> bấm OK & kiểm tra khóa Vulkan..."))
+                ensure_tft_vulkan_config(device_id, log_fn=log_fn, force=True)
                 adb_tap(device_id, *pos_ok_sys)
                 last_login_ui_at = time.time()
                 time.sleep(1.8)
@@ -1237,7 +1239,7 @@ def login_account(
                     if pos_arrow2:
                         adb_tap(device_id, *pos_arrow2)
                         submitted_at = time.time()
-                        deadline = max(deadline, submitted_at + 300)
+                        deadline = max(deadline, submitted_at + 420)
                         submit_clicks = 1
                         saw_login_submit = True
                         last_login_ui_at = submitted_at
@@ -1250,22 +1252,29 @@ def login_account(
                         time.sleep(3.5)
                         continue
 
-                if not typed_user and not typed_pass and (time.time() - last_login_ui_at > 45):
+                in_wv_stuck = is_riot_login_webview(sc)
+                stuck_wait_sec = 45 if in_wv_stuck else 90
+                if not typed_user and not typed_pass and (time.time() - last_login_ui_at > stuck_wait_sec):
+                    if not in_wv_stuck and is_tft_foreground(device_id) and is_tft_actively_loading(device_id) and (time.time() - start_t < 300):
+                        log_fn(fmt_log(device_id, "[LOGIN] Game đang tải tài nguyên / vào sảnh -> tiếp tục chờ (không reset ngang)..."))
+                        last_login_ui_at = time.time()
+                        time.sleep(5.0)
+                        continue
                     stuck_resets += 1
                     last_login_ui_at = time.time()
                     if stuck_resets == 1:
-                        if is_riot_login_webview(sc):
+                        if in_wv_stuck:
                             log_fn(fmt_log(device_id, "[LOGIN] Màn hình WebView cũ treo >45s chưa thấy ô nhập -> bấm X + BACK để reset form!"))
                             adb_tap(device_id, *POS_LOGIN_WEBVIEW_CLOSE)
                             time.sleep(1.0)
                             adb_keyevent(device_id, 4)
                         else:
-                            log_fn(fmt_log(device_id, "[LOGIN] Quá 45s chưa thấy nút Đăng nhập -> đưa TFT lên màn hình chính..."))
+                            log_fn(fmt_log(device_id, "[LOGIN] Quá 90s chưa thấy nút Đăng nhập -> đưa TFT lên màn hình chính..."))
                             ensure_tft_foreground(device_id)
                         time.sleep(3.0)
                         continue
                     elif stuck_resets == 2:
-                        log_fn(fmt_log(device_id, "[LOGIN] Quá 90s chưa vào được form đăng nhập -> khởi động lại TFT (tắt Proxy ':0')!"))
+                        log_fn(fmt_log(device_id, "[LOGIN] Quá 180s chưa vào được form đăng nhập -> khởi động lại TFT (tắt Proxy ':0')!"))
                         relaunch_tft_process(device_id)
                         time.sleep(12.0)
                         continue
@@ -1616,8 +1625,10 @@ def reboot_emulator_and_relaunch_tft(
             time.sleep(1)
 
         CERT_CHECKED_DEVICES.discard(device_id)
+        VULKAN_CHECKED_DEVICES.discard(device_id)
         clear_proxy_direct_cooldown(device_id)
         disable_anr_dialog(device_id)
+        ensure_tft_vulkan_config(device_id, log_fn=log_fn, force=True)
         if PROXY_ENSURE_CALLBACK is not None:
             try:
                 PROXY_ENSURE_CALLBACK(device_id, force_restart=False)
@@ -1700,14 +1711,16 @@ def dismiss_known_popup(
                 time.sleep(1.5)
                 ensure_tft_foreground(device_id)
             elif tpl == "nut_ok_opengl.png":
+                ensure_tft_vulkan_config(device_id, log_fn=log_fn, force=True)
                 crashes = [t for t in DEVICE_CRASH_TIMESTAMPS.get(device_id, []) if now_t - t <= 180]
                 crashes.append(now_t)
                 DEVICE_CRASH_TIMESTAMPS[device_id] = crashes
-                log_fn(fmt_log(device_id, f"Phát hiện lỗi OpenGL ({len(crashes)}/3) -> bấm OK..."))
+                log_fn(fmt_log(device_id, f"Phát hiện lỗi OpenGL ({len(crashes)}/3) -> đã khóa Vulkan & bấm OK..."))
                 if len(crashes) >= 3 and device_id not in REBOOTING_DEVICES:
                     reboot_emulator_and_relaunch_tft(device_id, stop_flag=stop_flag, log_fn=log_fn)
                     return "rebooted_emulator"
             elif tpl == "nutok.png":
+                ensure_tft_vulkan_config(device_id, log_fn=log_fn, force=True)
                 log_fn(fmt_log(device_id, "Phát hiện hộp thoại nút OK (nutok.png) -> bấm OK..."))
             elif tpl in ("nut_bo_qua.png", "pengu_bo_qua.png"):
                 log_fn(fmt_log(device_id, "Phát hiện 'BỎ QUA HÀNH TRÌNH PENGU?' -> bấm BỎ QUA + xác nhận ✓..."))
@@ -1765,6 +1778,7 @@ def recover_login_error_with_login_mode(
             except Exception:
                 pass
             time.sleep(2)
+            ensure_tft_vulkan_config(device_id, log_fn=log_fn)
             try:
                 subprocess.run(
                     [ADB_EXEC, "-s", device_id, "shell", "am", "start", "-n", act],
@@ -1999,6 +2013,7 @@ def restart_tft_game(
         except Exception:
             pass
         time.sleep(2)
+        ensure_tft_vulkan_config(device_id, log_fn=log_fn)
         try:
             subprocess.run(
                 [ADB_EXEC, "-s", device_id, "shell", "am", "start", "-n", act],
@@ -2126,9 +2141,109 @@ def is_tft_foreground(device_id: str) -> bool:
         return True
 
 
+def ensure_tft_vulkan_config(device_id: str, log_fn=None, force: bool = False) -> bool:
+    """Khoa file DeviceProfiles.ini (chattr +i) de TFT 19.2+ tren LDPlayer 14 luon dung VulkanRHI,
+    tranh loi 'This device only supports OpenGL ES 2/3/3.1' va bi Unreal xoa mat file sau moi lan chay."""
+    if not force and device_id in VULKAN_CHECKED_DEVICES:
+        return True
+    cfg_dir = "/data/data/com.riotgames.league.teamfighttacticsvn/files/UnrealGame/TFT/TFT/Saved/Config/Android"
+    dp_path = f"{cfg_dir}/DeviceProfiles.ini"
+    dp_content = (
+        ";METADATA=(Diff=true, UseCommands=true)\n"
+        "[Android_Atom DeviceProfile]\n"
+        "BaseProfileName=Mobile\n"
+        "!CVars=ClearArray\n"
+        "+CVars=r.Android.DisableVulkanSupport=0\n"
+    )
+    b64 = base64.b64encode(dp_content.encode("utf-8")).decode("ascii")
+    try:
+        chk = subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", f"su 0 lsattr {dp_path} 2>/dev/null"],
+            capture_output=True,
+            text=True,
+            creationflags=NO_WINDOW,
+            timeout=6,
+        )
+        out_chk = (chk.stdout or "").strip()
+        if out_chk and "i" in out_chk.split()[0]:
+            VULKAN_CHECKED_DEVICES.add(device_id)
+            return True
+    except Exception:
+        pass
+    cmd = (
+        f"su 0 sh -c 'mkdir -p {cfg_dir} && "
+        f"UIDGID=$(stat -c %u:%g {cfg_dir} 2>/dev/null || echo 0:0) && "
+        f"chattr -i {dp_path} 2>/dev/null; "
+        f"echo {b64} | base64 -d > {dp_path} && "
+        f"chown $UIDGID {dp_path} && chmod 444 {dp_path} && "
+        f"chattr +i {dp_path} 2>/dev/null; true'"
+    )
+    try:
+        subprocess.run(
+            [ADB_EXEC, "-s", device_id, "shell", cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+            timeout=10,
+        )
+        VULKAN_CHECKED_DEVICES.add(device_id)
+        if log_fn:
+            log_fn(fmt_log(device_id, "[VULKAN] Đã khóa DeviceProfiles.ini (chattr +i) để chạy VulkanRHI trên LD14!"))
+        return True
+    except Exception:
+        return False
+
+
+def is_tft_actively_loading(device_id: str) -> bool:
+    """Kiem tra TFT.log co dang cap nhat tai tai nguyen/load map trong 20s gan day khong
+    de tranh reset ngang khi acc moi dang tai vao sanh/tran huan luyen."""
+    log_path = "/sdcard/Android/data/com.riotgames.league.teamfighttacticsvn/files/UnrealGame/TFT/TFT/Saved/Logs/TFT.log"
+    try:
+        res = subprocess.run(
+            [
+                ADB_EXEC,
+                "-s",
+                device_id,
+                "shell",
+                f"su 0 sh -c 'NOW=$(date +%s); MT=$(stat -c %Y {log_path} 2>/dev/null || echo 0); echo $((NOW-MT)); tail -n 12 {log_path} 2>/dev/null'",
+            ],
+            capture_output=True,
+            text=True,
+            creationflags=NO_WINDOW,
+            timeout=6,
+        )
+        lines = (res.stdout or "").splitlines()
+        if not lines:
+            return False
+        age = int(lines[0].strip())
+        if age < 0 or age > 20:
+            return False
+        tail_txt = "\n".join(lines[1:])
+        for marker in (
+            "LoadingAssets",
+            "TFTLoadingSubsystem",
+            "LoadMap",
+            "Compiling",
+            "ShaderPipelineCache",
+            "PakFile",
+            "Bootstrap",
+            "Frontend",
+            "Patching",
+            "PreInit",
+            "AsyncLoading",
+            "VulkanPSO",
+        ):
+            if marker in tail_txt:
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def relaunch_tft_process(device_id: str):
     """Force-stop va mo lai TFT (giu nguyen trang thai proxy hien tai)."""
     pkg = "com.riotgames.league.teamfighttacticsvn"
+    ensure_tft_vulkan_config(device_id)
     try:
         subprocess.run(
             [ADB_EXEC, "-s", device_id, "shell", "am", "force-stop", pkg],
@@ -2146,6 +2261,7 @@ def relaunch_tft_process(device_id: str):
 def ensure_tft_foreground(device_id: str):
     pkg = "com.riotgames.league.teamfighttacticsvn"
     act = f"{pkg}/com.epicgames.unreal.SplashActivity"
+    ensure_tft_vulkan_config(device_id)
     try:
         subprocess.run(
             [ADB_EXEC, "-s", device_id, "shell", "am", "start", "-n", act],
