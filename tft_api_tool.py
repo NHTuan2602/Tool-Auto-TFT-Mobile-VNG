@@ -1086,9 +1086,10 @@ def login_account(
                     deadline = max(deadline, time.time() + 180)
                     time.sleep(5.0)
                     continue
-                saw_login_submit = True
-                last_login_ui_at = time.time()
-                deadline = max(deadline, time.time() + 180)
+                if stage_now is not None:
+                    saw_login_submit = True
+                    last_login_ui_at = time.time()
+                    deadline = max(deadline, time.time() + 180)
                 time.sleep(3.0)
                 continue
 
@@ -1777,10 +1778,21 @@ def recover_login_error_with_login_mode(
 
             wait_start = time.time()
             anr_hits = 0
+            login_screen_hits = 0
+            hit_login_screen = False
             while time.time() - wait_start < wait_sec:
                 if stop_flag and stop_flag():
                     return False
                 sc = adb_screencap(device_id)
+                if is_at_login_screen(sc):
+                    login_screen_hits += 1
+                    if login_screen_hits >= 2:
+                        hit_login_screen = True
+                        log_fn(fmt_log(device_id, "[LOGIN] Game đang ở màn hình Đăng nhập (chưa đăng nhập acc) -> dừng reset để tự đăng nhập!"))
+                        break
+                    time.sleep(2.0)
+                    continue
+                login_screen_hits = 0
                 if is_at_lobby(sc) or is_in_match_by_ui(sc):
                     recovered = True
                     log_fn(fmt_log(device_id, "Đã vào sảnh/trận bằng Chế độ Đăng nhập (Proxy TẮT)!"))
@@ -1803,7 +1815,7 @@ def recover_login_error_with_login_mode(
                 anr_hits = 0
                 time.sleep(2.5)
 
-            if recovered:
+            if recovered or hit_login_screen:
                 break
 
             if r_idx < max_rounds:
@@ -2007,10 +2019,19 @@ def restart_tft_game(
         reconnect_hits = 0
         anr_hits = 0
         anr_restarts = 0
+        login_screen_hits = 0
         while time.time() - wait_start < max_wait:
             if stop_flag and stop_flag():
                 return False
             sc = adb_screencap(device_id)
+            if is_at_login_screen(sc):
+                login_screen_hits += 1
+                if login_screen_hits >= 2:
+                    log_fn(fmt_log(device_id, "[LOGIN] Game mở ra màn hình Đăng nhập (chưa có acc) -> dừng chờ reset để tự đăng nhập!"))
+                    return False
+                time.sleep(2.0)
+                continue
+            login_screen_hits = 0
             if dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
                 anr_hits = 0
                 time.sleep(2.0)
@@ -2171,6 +2192,16 @@ def wait_for_session_file(
     timeout: int = 90,
     raise_on_timeout: bool = True,
 ) -> dict | None:
+    if device_id:
+        sc0 = adb_screencap(device_id)
+        if is_at_login_screen(sc0):
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except Exception:
+                pass
+            log_fn(fmt_log(device_id, "[LOGIN] Đang ở màn hình Đăng nhập -> bỏ qua session cũ để chuyển sang tự đăng nhập!"))
+            return None
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -2185,6 +2216,11 @@ def wait_for_session_file(
     while time.time() - start_t < timeout:
         if stop_flag and stop_flag():
             raise RuntimeError("Đã dừng khi chờ lấy session.")
+        if device_id:
+            sc_chk = adb_screencap(device_id)
+            if is_at_login_screen(sc_chk):
+                log_fn(fmt_log(device_id, "[LOGIN] Xuất hiện màn hình Đăng nhập khi đang chờ token -> thoát để tự đăng nhập!"))
+                return None
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
@@ -3202,6 +3238,10 @@ def play_match_until_gg(
             return False
 
         screen = adb_screencap(device_id)
+        if is_at_login_screen(screen):
+            log_fn(fmt_log(device_id, "[LOGIN] Phát hiện bị văng về màn hình Đăng nhập trong trận -> thoát để tự đăng nhập lại!"))
+            completed_valid = False
+            break
         if find_template(screen, "nut_dong_ung_dung.png") or find_template(screen, "nutok.png"):
             dismiss_known_popup(device_id, screen, log_fn=log_fn, stop_flag=stop_flag)
             time.sleep(2)
@@ -3360,6 +3400,8 @@ def queue_and_enter_match(
     client: TFTApiClient,
     match_label: str,
     queue_id: int = 1090,
+    accounts_file: str = FILE_ACCOUNTS,
+    done_file: str = FILE_DONE_20,
     stop_flag=None,
     log_fn=print,
 ) -> bool:
@@ -3377,6 +3419,7 @@ def queue_and_enter_match(
         unknown_hits = 0
         choi_stuck_hits = 0
         anr_hits = 0
+        login_screen_hits = 0
         pengu_banner_tried = False
 
         while time.time() - ui_start < ui_timeout:
@@ -3387,6 +3430,41 @@ def queue_and_enter_match(
                 return True
 
             sc = adb_screencap(device_id)
+
+            if is_at_login_screen(sc):
+                login_screen_hits += 1
+                if login_screen_hits >= 2:
+                    log_fn(
+                        fmt_log(
+                            device_id,
+                            f"[{match_label}] [LOGIN] Phát hiện màn hình Đăng nhập (chưa đăng nhập / bị đăng xuất) -> tự đăng nhập acc mới (KHÔNG reset game)!",
+                        )
+                    )
+                    try:
+                        if client.session_file and os.path.exists(client.session_file):
+                            os.remove(client.session_file)
+                    except Exception:
+                        pass
+                    client.bearer = ""
+                    client.puuid = ""
+                    client.username = ""
+                    client.riot_id = ""
+                    auto_fill_login_if_needed(
+                        device_id,
+                        accounts_file=accounts_file,
+                        done_file=done_file,
+                        stop_flag=stop_flag,
+                        log_fn=log_fn,
+                    )
+                    login_screen_hits = 0
+                    unknown_hits = 0
+                    choi_stuck_hits = 0
+                    ui_start = time.time()
+                    time.sleep(2.5)
+                    continue
+                time.sleep(1.8)
+                continue
+            login_screen_hits = 0
 
             if dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
                 unknown_hits = 0
@@ -3499,6 +3577,17 @@ def queue_and_enter_match(
             time.sleep(2.0)
 
         if not started_queue and client.is_in_active_game() is not True:
+            sc_end = adb_screencap(device_id)
+            if is_at_login_screen(sc_end):
+                log_fn(fmt_log(device_id, f"[{match_label}] Đang ở màn hình Đăng nhập -> chuyển sang tự đăng nhập (KHÔNG reset game)!"))
+                auto_fill_login_if_needed(
+                    device_id,
+                    accounts_file=accounts_file,
+                    done_file=done_file,
+                    stop_flag=stop_flag,
+                    log_fn=log_fn,
+                )
+                continue
             log_fn(fmt_log(device_id, f"[{match_label}] Không thấy nút Sẵn sàng / Bắt đầu (lần {attempt}/5)..."))
             if attempt in (3, 5):
                 restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn)
@@ -3604,7 +3693,16 @@ def run_single_match_spin_out(
         for attempt in range(1, 4):
             if stop_flag and stop_flag():
                 return
-            if not queue_and_enter_match(device_id, client, "1/1", queue_id=queue_id, stop_flag=stop_flag, log_fn=log_fn):
+            if not queue_and_enter_match(
+                device_id,
+                client,
+                "1/1",
+                queue_id=queue_id,
+                accounts_file=accounts_file,
+                done_file=done_file,
+                stop_flag=stop_flag,
+                log_fn=log_fn,
+            ):
                 break
             ok = play_match_until_gg(device_id, client, stop_flag=stop_flag, log_fn=log_fn)
             if stop_flag and stop_flag():
@@ -3773,6 +3871,9 @@ def refresh_account_session_and_progress(
             raise RuntimeError("Đã dừng khi quét acc mới.")
 
         sc = adb_screencap(device_id)
+        if is_at_login_screen(sc):
+            log_fn(fmt_log(device_id, "[LOGIN] Phát hiện màn hình Đăng nhập khi quét token -> dừng quét để tự đăng nhập!"))
+            break
         popup = dismiss_known_popup(device_id, sc, log_fn=log_fn, stop_flag=stop_flag)
         if popup:
             if popup == "nut_ket_noi_lai.png":
@@ -3886,7 +3987,16 @@ def run_farm_loop(
                     if completed >= max_matches:
                         break
             label = f"{completed + 1}/{max_matches}"
-            if not queue_and_enter_match(device_id, client, label, queue_id=queue_id, stop_flag=stop_flag, log_fn=log_fn):
+            if not queue_and_enter_match(
+                device_id,
+                client,
+                label,
+                queue_id=queue_id,
+                accounts_file=accounts_file,
+                done_file=done_file,
+                stop_flag=stop_flag,
+                log_fn=log_fn,
+            ):
                 if stop_flag and stop_flag():
                     log_fn(fmt_log(device_id, f"Đã dừng theo yêu cầu ({completed}/{max_matches} trận)."))
                     return
