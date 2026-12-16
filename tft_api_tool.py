@@ -142,6 +142,7 @@ POPUP_TEMPLATES = (
     ("nut_doi_anr.png", 0.80),
     ("nut_dong_ung_dung.png", 0.80),
     ("nut_ok_opengl.png", 0.80),
+    ("nutok.png", 0.80),
     ("nut_ket_noi_lai.png", 0.80),
     ("tich.png", 0.78),
     ("pengu_tiep_tuc.png", 0.78),
@@ -154,6 +155,7 @@ QUEUE_SAFE_POPUPS = {
     "nut_doi_anr.png",
     "nut_dong_ung_dung.png",
     "nut_ok_opengl.png",
+    "nutok.png",
     "nut_ket_noi_lai.png",
     "tich.png",
 }
@@ -191,6 +193,7 @@ DEVICE_ANR_TIMESTAMPS: dict[str, list[float]] = {}
 CERT_CHECKED_DEVICES: set[str] = set()
 DEVICE_LOGIN_LOCKS: dict[str, threading.Lock] = {}
 DEVICE_LOGIN_LOCKS_GUARD = threading.Lock()
+DEVICE_LOGIN_FAIL_STREAK: dict[str, list[str]] = {}
 
 
 def register_proxy_ensure_callback(cb):
@@ -1034,6 +1037,14 @@ def login_account(
                 log_fn(fmt_log(device_id, f"[LOGIN] Acc {username} báo lỗi đăng nhập!"))
                 return False
 
+            pos_ok_sys = find_template(sc, "nutok.png", threshold=0.80)
+            if pos_ok_sys:
+                log_fn(fmt_log(device_id, "[LOGIN] Phát hiện hộp thoại nút OK (nutok.png) -> bấm OK..."))
+                adb_tap(device_id, *pos_ok_sys)
+                last_login_ui_at = time.time()
+                time.sleep(1.8)
+                continue
+
             if detect_wrong_credentials_banner(sc):
                 wrong_pass_retries += 1
                 last_login_ui_at = time.time()
@@ -1264,6 +1275,34 @@ def login_account(
             time.sleep(2.0)
     finally:
         dev_lock.release()
+        if logged_in:
+            with DEVICE_LOGIN_LOCKS_GUARD:
+                DEVICE_LOGIN_FAIL_STREAK.pop(device_id, None)
+        elif not (stop_flag and stop_flag()):
+            streak_len = 0
+            recent_fails = ""
+            with DEVICE_LOGIN_LOCKS_GUARD:
+                st_list = DEVICE_LOGIN_FAIL_STREAK.setdefault(device_id, [])
+                st_list.append(username)
+                streak_len = len(st_list)
+                if streak_len >= 2 and streak_len % 2 == 0:
+                    recent_fails = ", ".join(st_list[-2:])
+            if recent_fails:
+                ts_now = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
+                tg_warn = (
+                    f"⚠️ ĐĂNG NHẬP THẤT BẠI LIÊN TIẾP ({streak_len} acc)\n"
+                    f"- Giả lập: {device_id}\n"
+                    f"- 2 acc vừa lỗi: {recent_fails}\n"
+                    f"- Anh kiểm tra xem có bị dính CAPTCHA không để tự giải nhé!\n"
+                    f"- Lúc: {ts_now}"
+                )
+                log_fn(
+                    fmt_log(
+                        device_id,
+                        f"[LOGIN] Thất bại {streak_len} acc liên tiếp ({recent_fails}) -> đã gửi cảnh báo kiểm tra CAPTCHA qua Telegram!",
+                    )
+                )
+                send_telegram_text(tg_warn, log_fn=log_fn, async_mode=True)
         if not logged_in and not typed_user:
             release_unused_account(username)
             log_fn(fmt_log(device_id, f"[LOGIN] Chưa kịp điền {username} -> trả lại hàng đợi để không bỏ phí acc."))
@@ -1588,7 +1627,13 @@ def reboot_emulator_and_relaunch_tft(
         if saved_proxy and is_proxy_reachable(saved_proxy):
             set_device_proxy(device_id, saved_proxy)
 
-        log_fn(fmt_log(device_id, "[REBOOT LD] Giả lập đã khởi động xong -> tự mở lại game TFT!"))
+        log_fn(fmt_log(device_id, "[REBOOT LD] Giả lập đã khởi động xong -> kiểm tra hộp thoại OK & tự mở lại game TFT!"))
+        sc_boot = adb_screencap(device_id)
+        pos_boot_ok = find_template(sc_boot, "nutok.png", threshold=0.80)
+        if pos_boot_ok:
+            log_fn(fmt_log(device_id, "[REBOOT LD] Phát hiện nút OK sau khi khởi động máy (nutok.png) -> bấm OK..."))
+            adb_tap(device_id, *pos_boot_ok)
+            time.sleep(1.5)
         restart_tft_game(device_id, stop_flag=stop_flag, log_fn=log_fn, allow_login_recovery=True)
         return True
     finally:
@@ -1661,6 +1706,8 @@ def dismiss_known_popup(
                 if len(crashes) >= 3 and device_id not in REBOOTING_DEVICES:
                     reboot_emulator_and_relaunch_tft(device_id, stop_flag=stop_flag, log_fn=log_fn)
                     return "rebooted_emulator"
+            elif tpl == "nutok.png":
+                log_fn(fmt_log(device_id, "Phát hiện hộp thoại nút OK (nutok.png) -> bấm OK..."))
             elif tpl in ("nut_bo_qua.png", "pengu_bo_qua.png"):
                 log_fn(fmt_log(device_id, "Phát hiện 'BỎ QUA HÀNH TRÌNH PENGU?' -> bấm BỎ QUA + xác nhận ✓..."))
                 time.sleep(1.4)
@@ -3155,7 +3202,7 @@ def play_match_until_gg(
             return False
 
         screen = adb_screencap(device_id)
-        if find_template(screen, "nut_dong_ung_dung.png"):
+        if find_template(screen, "nut_dong_ung_dung.png") or find_template(screen, "nutok.png"):
             dismiss_known_popup(device_id, screen, log_fn=log_fn, stop_flag=stop_flag)
             time.sleep(2)
             continue
