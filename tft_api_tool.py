@@ -1,5 +1,6 @@
 import argparse
 import base64
+import difflib
 import hashlib
 import json
 import os
@@ -195,6 +196,8 @@ VULKAN_CHECKED_DEVICES: set[str] = set()
 DEVICE_LOGIN_LOCKS: dict[str, threading.Lock] = {}
 DEVICE_LOGIN_LOCKS_GUARD = threading.Lock()
 DEVICE_LOGIN_FAIL_STREAK: dict[str, list[str]] = {}
+DEVICE_LAST_LOGIN_USER: dict[str, str] = {}
+_ACCOUNTS_NAMES_CACHE: dict[str, tuple[float, list[str]]] = {}
 
 
 def register_proxy_ensure_callback(cb):
@@ -567,18 +570,133 @@ def lookup_account_password(username: str, accounts_file: str = FILE_ACCOUNTS) -
     return ""
 
 
+def load_account_usernames(accounts_file: str = FILE_ACCOUNTS) -> list[str]:
+    """Doc danh sach username tu file acc (co cache theo mtime de so khop Riot ID)."""
+    if not accounts_file or not os.path.exists(accounts_file):
+        return []
+    try:
+        mt = os.path.getmtime(accounts_file)
+        cached = _ACCOUNTS_NAMES_CACHE.get(accounts_file)
+        if cached and cached[0] == mt:
+            return cached[1]
+        names: list[str] = []
+        seen: set[str] = set()
+        with open(accounts_file, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = [p.strip() for p in line.strip().split("|")]
+                if len(parts) >= 2 and parts[0]:
+                    low = parts[0].lower()
+                    if low not in seen:
+                        seen.add(low)
+                        names.append(parts[0])
+        _ACCOUNTS_NAMES_CACHE[accounts_file] = (mt, names)
+        return names
+    except Exception:
+        return []
+
+
+def is_account_in_done_file(username: str, done_file: str = FILE_DONE_20) -> bool:
+    if not username or not done_file or not os.path.exists(done_file):
+        return False
+    u_low = username.strip().lower()
+    try:
+        with open(done_file, "r", encoding="utf-8") as f:
+            for line in f:
+                u = line.split("|")[0].strip().lower()
+                if u and u == u_low:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def match_account_name(name_a: str, name_b: str) -> bool:
+    """So khop ten acc / Riot ID (khong phan biet hoa thuong, cho phep sai so OCR 1 ky tu neu dai >=5)."""
+    a = (name_a or "").strip().split("#")[0].strip().lower()
+    b = (name_b or "").strip().split("#")[0].strip().lower()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) >= 5 and len(b) >= 5 and abs(len(a) - len(b)) <= 1:
+        return difflib.SequenceMatcher(None, a, b).ratio() >= 0.82
+    return False
+
+
+def read_lobby_riot_id(screen, accounts_file: str = FILE_ACCOUNTS) -> str:
+    """Doc Riot ID (phan truoc #tag) o goc tren ben trai sanh TFT bang OCR
+    va doi chieu voi danh sach acc (vi ten dang nhap trung Riot ID)."""
+    if screen is None or screen.size == 0:
+        return ""
+    try:
+        h, w = screen.shape[:2]
+        x1, y1 = int(w * (134 / 1280.0)), int(h * (36 / 720.0))
+        x2, y2 = int(w * (455 / 1280.0)), int(h * (84 / 720.0))
+        crop = screen[y1:y2, x1:x2]
+        if crop.size == 0:
+            return ""
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        up = cv2.resize(gray, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+        cfg = "--psm 7 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#_-."
+        candidates: list[str] = []
+        for thr in (200, 185, 165, 150):
+            _, th = cv2.threshold(up, thr, 255, cv2.THRESH_BINARY_INV)
+            raw = pytesseract.image_to_string(th, config=cfg).strip()
+            if not raw:
+                continue
+            gn = raw.split("#")[0].strip()
+            gn = re.sub(r"[^A-Za-z0-9_.-]", "", gn).strip("._-")
+            if len(gn) >= 4 and gn not in candidates:
+                candidates.append(gn)
+        if not candidates:
+            return ""
+        known = load_account_usernames(accounts_file)
+        if known:
+            known_low = {k.lower(): k for k in known}
+            for cand in candidates:
+                if cand.lower() in known_low:
+                    return known_low[cand.lower()]
+            best_name = ""
+            best_ratio = 0.0
+            for cand in candidates:
+                cl = cand.lower()
+                for k in known:
+                    kl = k.lower()
+                    if abs(len(cl) - len(kl)) > 1:
+                        continue
+                    r = difflib.SequenceMatcher(None, cl, kl).ratio()
+                    if r > best_ratio:
+                        best_ratio = r
+                        best_name = k
+            if best_name and best_ratio >= 0.78:
+                return best_name
+        return candidates[0]
+    except Exception:
+        return ""
+
+
 def resolve_real_account(
     client: "TFTApiClient",
     cur_user: str = "",
     cur_pass: str = "",
     accounts_file: str = FILE_ACCOUNTS,
+    device_id: str | None = None,
 ) -> tuple[str, str]:
-    """Lay dung ten dang nhap that tu JWT user_info_token cua Riot va tra lai mat khau tuong ung."""
+    """Lay dung ten dang nhap that tu JWT user_info_token / Riot ID cua Riot va tra lai mat khau tuong ung."""
     try:
         client.refresh_from_disk()
     except Exception:
         pass
-    real_u = (client.username or "").strip() or (cur_user or "").strip()
+    jwt_riot = (client.riot_id or "").split("#")[0].strip()
+    real_u = (client.username or "").strip() or jwt_riot
+    if not real_u and device_id:
+        try:
+            sc_id = adb_screencap(device_id)
+            if sc_id is not None and is_at_lobby(sc_id):
+                real_u = read_lobby_riot_id(sc_id, accounts_file=accounts_file)
+        except Exception:
+            pass
+    real_u = real_u or (cur_user or "").strip()
     if not real_u:
         return "", ""
     if cur_pass and cur_user and real_u.lower() == cur_user.strip().lower():
@@ -868,7 +986,7 @@ def dismiss_pengu_journey_if_present(device_id: str, screen, log_fn=print) -> st
                 break
         return "pengu_skip_icon"
 
-    pos_tt = find_template(screen, "pengu_tiep_tuc.png", threshold=0.74)
+    pos_tt = find_template(screen, "pengu_tiep_tuc.png", threshold=0.78)
     if pos_tt:
         log_fn(fmt_log(device_id, "[PENGU] Bấm TIẾP TỤC..."))
         adb_tap(device_id, *pos_tt)
@@ -978,13 +1096,16 @@ def login_account(
     username: str,
     password: str,
     require_fresh_login: bool = False,
+    old_username: str = "",
+    accounts_file: str = FILE_ACCOUNTS,
+    done_file: str = FILE_DONE_20,
     stop_flag=None,
     log_fn=print,
 ) -> bool:
     """Dang nhap 1 acc cu the (tam tat Proxy ':0' de tranh loi TLS login):
     - Co khoa theo tung device (tranh 2 luong cung go 2 acc vao 1 o input).
     - Luon xoa sach o input truoc khi go; neu bao sai TK/MK (chu tim) -> bam X dong form de reset trang.
-    - Neu require_fresh_login=True: BAT BUOC phai qua man hinh login & gui tk/mk moi truoc khi nhan sanh.
+    - Xac thuc bang Riot ID tren sanh (do ten dang nhap trung Riot ID) va KHONG bao loi khi da vao Pengu/Huan luyen.
     """
     dev_lock = _get_device_login_lock(device_id)
     if not dev_lock.acquire(blocking=False):
@@ -1003,7 +1124,9 @@ def login_account(
     submit_clicks = 0
     wrong_pass_retries = 0
     saw_login_submit = not require_fresh_login
+    entered_pengu = False
     logged_in = False
+    actual_logged_user = ""
     start_t = time.time()
     deadline = start_t + 420
     last_fg_check = 0.0
@@ -1045,6 +1168,24 @@ def login_account(
                 adb_tap(device_id, *pos_ok_sys)
                 last_login_ui_at = time.time()
                 time.sleep(1.8)
+                continue
+
+            pos_anr = find_template(sc, "nut_doi_anr.png", threshold=0.80)
+            if pos_anr:
+                log_fn(fmt_log(device_id, "[LOGIN] Phát hiện bảng Không phản hồi (ANR) -> bấm Đợi..."))
+                adb_tap(device_id, *pos_anr)
+                last_login_ui_at = time.time()
+                time.sleep(2.0)
+                continue
+
+            pos_stopped = find_template(sc, "nut_dong_ung_dung.png", threshold=0.80)
+            if pos_stopped:
+                log_fn(fmt_log(device_id, "[LOGIN] Phát hiện bảng 'Ứng dụng đã dừng' -> đóng & tự mở lại TFT..."))
+                adb_tap(device_id, *pos_stopped)
+                last_login_ui_at = time.time()
+                time.sleep(2.0)
+                ensure_tft_foreground(device_id)
+                time.sleep(4.0)
                 continue
 
             if detect_wrong_credentials_banner(sc):
@@ -1096,14 +1237,20 @@ def login_account(
                 continue
 
             if not is_at_login_screen(sc) and dismiss_pengu_journey_if_present(device_id, sc, log_fn=log_fn):
+                entered_pengu = True
+                saw_login_submit = True
                 last_login_ui_at = time.time()
+                deadline = min(start_t + 960, max(deadline, time.time() + 240))
                 time.sleep(2.0)
                 continue
 
             if not is_at_login_screen(sc) and exited_tutorial and not pengu_banner_tried:
                 if find_template(sc, "hanhtrinhpengu.png", threshold=0.75):
                     pengu_banner_tried = True
+                    entered_pengu = True
+                    saw_login_submit = True
                     last_login_ui_at = time.time()
+                    deadline = min(start_t + 960, max(deadline, time.time() + 240))
                     try_open_pengu_banner_and_skip(device_id, sc, log_fn=log_fn)
                     time.sleep(2.0)
                     continue
@@ -1118,21 +1265,94 @@ def login_account(
                     continue
 
             if is_at_lobby(sc):
-                if saw_login_submit:
-                    if exited_tutorial and not pengu_banner_tried and find_template(sc, "hanhtrinhpengu.png", threshold=0.75):
-                        pengu_banner_tried = True
-                        try_open_pengu_banner_and_skip(device_id, sc, log_fn=log_fn)
+                if (exited_tutorial or entered_pengu) and not pengu_banner_tried and find_template(sc, "hanhtrinhpengu.png", threshold=0.75):
+                    pengu_banner_tried = True
+                    try_open_pengu_banner_and_skip(device_id, sc, log_fn=log_fn)
+                    time.sleep(2.0)
+                    continue
+
+                lobby_id = read_lobby_riot_id(sc, accounts_file=accounts_file)
+                if lobby_id:
+                    if old_username and match_account_name(lobby_id, old_username):
+                        unexpected_lobby_hits += 1
+                        if unexpected_lobby_hits >= 2:
+                            log_fn(
+                                fmt_log(
+                                    device_id,
+                                    f"[LOGIN] Đọc Riot ID sảnh = '{lobby_id}' vẫn trùng acc cũ '{old_username}' -> tự đăng xuất trước khi nhập {username}!",
+                                )
+                            )
+                            logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                            unexpected_lobby_hits = 0
+                            last_login_ui_at = time.time()
+                            dirty_form_hits = 0
+                            time.sleep(2.0)
+                            continue
                         time.sleep(2.0)
                         continue
-                    log_fn(fmt_log(device_id, f"[LOGIN] {username} đã vào sảnh thành công (đã qua huấn luyện/Pengu)!"))
+
+                    if match_account_name(lobby_id, username):
+                        actual_logged_user = username
+                        log_fn(
+                            fmt_log(
+                                device_id,
+                                f"[LOGIN] Xác nhận Riot ID sảnh '{lobby_id}' khớp acc '{username}' -> vào sảnh thành công!",
+                            )
+                        )
+                        logged_in = True
+                        break
+
+                    if is_account_in_done_file(lobby_id, done_file=done_file):
+                        unexpected_lobby_hits += 1
+                        if unexpected_lobby_hits >= 2:
+                            log_fn(
+                                fmt_log(
+                                    device_id,
+                                    f"[LOGIN] Đọc Riot ID sảnh = '{lobby_id}' đã hoàn thành trước đó -> tự đăng xuất trước khi nhập {username}!",
+                                )
+                            )
+                            logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
+                            unexpected_lobby_hits = 0
+                            last_login_ui_at = time.time()
+                            dirty_form_hits = 0
+                            time.sleep(2.0)
+                            continue
+                        time.sleep(2.0)
+                        continue
+
+                    known_pwd = lookup_account_password(lobby_id, accounts_file=accounts_file)
+                    if known_pwd or entered_pengu or exited_tutorial:
+                        actual_logged_user = lobby_id
+                        if not typed_user:
+                            release_unused_account(username)
+                        with FILE_LOCK:
+                            USED_ACCS_MEM.add(lobby_id)
+                        log_fn(
+                            fmt_log(
+                                device_id,
+                                f"[LOGIN] Đọc Riot ID sảnh = '{lobby_id}' (acc hợp lệ chưa làm, khác '{username}') -> giữ nguyên '{lobby_id}' để cày & trả '{username}' về hàng đợi!",
+                            )
+                        )
+                        logged_in = True
+                        break
+
+                if saw_login_submit or entered_pengu or exited_tutorial:
+                    actual_logged_user = lobby_id or username
+                    log_fn(
+                        fmt_log(
+                            device_id,
+                            f"[LOGIN] {actual_logged_user} đã vào sảnh thành công (đã qua huấn luyện/Pengu)!",
+                        )
+                    )
                     logged_in = True
                     break
+
                 unexpected_lobby_hits += 1
                 if unexpected_lobby_hits >= 2:
                     log_fn(
                         fmt_log(
                             device_id,
-                            f"[LOGIN] Đang ở trong sảnh acc khác (chưa về màn hình Đăng nhập) -> tự đăng xuất trước khi nhập {username}!",
+                            f"[LOGIN] Đang ở trong sảnh acc khác (Riot ID='{lobby_id or '?'}') -> tự đăng xuất trước khi nhập {username}!",
                         )
                     )
                     logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
@@ -1288,31 +1508,36 @@ def login_account(
         if logged_in:
             with DEVICE_LOGIN_LOCKS_GUARD:
                 DEVICE_LOGIN_FAIL_STREAK.pop(device_id, None)
+                DEVICE_LAST_LOGIN_USER[device_id] = actual_logged_user or username
         elif not (stop_flag and stop_flag()):
-            streak_len = 0
-            recent_fails = ""
-            with DEVICE_LOGIN_LOCKS_GUARD:
-                st_list = DEVICE_LOGIN_FAIL_STREAK.setdefault(device_id, [])
-                st_list.append(username)
-                streak_len = len(st_list)
-                if streak_len >= 2 and streak_len % 2 == 0:
-                    recent_fails = ", ".join(st_list[-2:])
-            if recent_fails:
-                ts_now = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
-                tg_warn = (
-                    f"⚠️ ĐĂNG NHẬP THẤT BẠI LIÊN TIẾP ({streak_len} acc)\n"
-                    f"- Giả lập: {device_id}\n"
-                    f"- 2 acc vừa lỗi: {recent_fails}\n"
-                    f"- Anh kiểm tra xem có bị dính CAPTCHA không để tự giải nhé!\n"
-                    f"- Lúc: {ts_now}"
-                )
-                log_fn(
-                    fmt_log(
-                        device_id,
-                        f"[LOGIN] Thất bại {streak_len} acc liên tiếp ({recent_fails}) -> đã gửi cảnh báo kiểm tra CAPTCHA qua Telegram!",
+            if entered_pengu or exited_tutorial:
+                with DEVICE_LOGIN_LOCKS_GUARD:
+                    DEVICE_LOGIN_FAIL_STREAK.pop(device_id, None)
+            else:
+                streak_len = 0
+                recent_fails = ""
+                with DEVICE_LOGIN_LOCKS_GUARD:
+                    st_list = DEVICE_LOGIN_FAIL_STREAK.setdefault(device_id, [])
+                    st_list.append(username)
+                    streak_len = len(st_list)
+                    if streak_len >= 2 and streak_len % 2 == 0:
+                        recent_fails = ", ".join(st_list[-2:])
+                if recent_fails:
+                    ts_now = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
+                    tg_warn = (
+                        f"⚠️ ĐĂNG NHẬP THẤT BẠI LIÊN TIẾP ({streak_len} acc)\n"
+                        f"- Giả lập: {device_id}\n"
+                        f"- 2 acc vừa lỗi: {recent_fails}\n"
+                        f"- Anh kiểm tra xem có bị dính CAPTCHA không để tự giải nhé!\n"
+                        f"- Lúc: {ts_now}"
                     )
-                )
-                send_telegram_text(tg_warn, log_fn=log_fn, async_mode=True)
+                    log_fn(
+                        fmt_log(
+                            device_id,
+                            f"[LOGIN] Thất bại {streak_len} acc liên tiếp ({recent_fails}) -> đã gửi cảnh báo kiểm tra CAPTCHA qua Telegram!",
+                        )
+                    )
+                    send_telegram_text(tg_warn, log_fn=log_fn, async_mode=True)
         if not logged_in and not typed_user:
             release_unused_account(username)
             log_fn(fmt_log(device_id, f"[LOGIN] Chưa kịp điền {username} -> trả lại hàng đợi để không bỏ phí acc."))
@@ -1364,8 +1589,20 @@ def auto_fill_login_if_needed(
         return None
     username, password = acc
     log_fn(fmt_log(device_id, f"[LOGIN] Phát hiện nút Đăng nhập -> tự đăng nhập acc: {username}"))
-    ok = login_account(device_id, username, password, stop_flag=stop_flag, log_fn=log_fn)
-    return (username, password) if ok else None
+    ok = login_account(
+        device_id,
+        username,
+        password,
+        accounts_file=accounts_file,
+        done_file=done_file,
+        stop_flag=stop_flag,
+        log_fn=log_fn,
+    )
+    if not ok:
+        return None
+    real_u = DEVICE_LAST_LOGIN_USER.get(device_id) or username
+    real_p = password if real_u.lower() == username.lower() else (lookup_account_password(real_u, accounts_file=accounts_file) or password)
+    return (real_u, real_p)
 
 
 def adb_tap(device_id: str, x: int, y: int):
@@ -3893,6 +4130,9 @@ def run_single_match_spin_out(
                 nxt_user,
                 nxt_pass,
                 require_fresh_login=True,
+                old_username=cur_acc_user,
+                accounts_file=accounts_file,
+                done_file=done_file,
                 stop_flag=stop_flag,
                 log_fn=log_fn,
             )
@@ -3901,6 +4141,10 @@ def run_single_match_spin_out(
             if not ok_login:
                 log_fn(fmt_log(device_id, f"[CĐ1 ĐỔI ACC] Đăng nhập {nxt_user} thất bại -> thử acc tiếp theo..."))
                 continue
+            logged_u = DEVICE_LAST_LOGIN_USER.get(device_id) or nxt_user
+            if logged_u.lower() != nxt_user.lower():
+                nxt_user = logged_u
+                nxt_pass = lookup_account_password(logged_u, accounts_file=accounts_file) or nxt_pass
             cur_acc_user, cur_acc_pass = nxt_user, nxt_pass
             new_client, _ = refresh_account_session_and_progress(
                 device_id,
@@ -3915,7 +4159,7 @@ def run_single_match_spin_out(
                 logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
                 continue
             client = new_client
-            real_u, real_p = resolve_real_account(client, nxt_user, nxt_pass, accounts_file=accounts_file)
+            real_u, real_p = resolve_real_account(client, nxt_user, nxt_pass, accounts_file=accounts_file, device_id=device_id)
             if client.username and client.username.lower() != nxt_user.lower():
                 log_fn(
                     fmt_log(
@@ -4223,6 +4467,9 @@ def run_farm_loop(
                     nxt_user,
                     nxt_pass,
                     require_fresh_login=True,
+                    old_username=cur_acc_user,
+                    accounts_file=accounts_file,
+                    done_file=done_file,
                     stop_flag=stop_flag,
                     log_fn=log_fn,
                 )
@@ -4232,6 +4479,10 @@ def run_farm_loop(
                     log_fn(fmt_log(device_id, f"[ĐỔI ACC] Đăng nhập {nxt_user} thất bại -> thử acc tiếp theo..."))
                     continue
 
+                logged_u = DEVICE_LAST_LOGIN_USER.get(device_id) or nxt_user
+                if logged_u.lower() != nxt_user.lower():
+                    nxt_user = logged_u
+                    nxt_pass = lookup_account_password(logged_u, accounts_file=accounts_file) or nxt_pass
                 cur_acc_user, cur_acc_pass = nxt_user, nxt_pass
                 new_client, p20_new = refresh_account_session_and_progress(
                     device_id,
@@ -4246,7 +4497,7 @@ def run_farm_loop(
                     logout_current_account(device_id, stop_flag=stop_flag, log_fn=log_fn)
                     continue
                 client = new_client
-                real_u, real_p = resolve_real_account(client, nxt_user, nxt_pass, accounts_file=accounts_file)
+                real_u, real_p = resolve_real_account(client, nxt_user, nxt_pass, accounts_file=accounts_file, device_id=device_id)
                 if client.username and client.username.lower() != nxt_user.lower():
                     log_fn(
                         fmt_log(
