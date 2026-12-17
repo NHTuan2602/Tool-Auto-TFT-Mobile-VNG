@@ -196,6 +196,7 @@ VULKAN_CHECKED_DEVICES: set[str] = set()
 DEVICE_LOGIN_LOCKS: dict[str, threading.Lock] = {}
 DEVICE_LOGIN_LOCKS_GUARD = threading.Lock()
 DEVICE_LOGIN_FAIL_STREAK: dict[str, list[str]] = {}
+DEVICE_CAPTCHA_ALERT_AT: dict[str, float] = {}
 DEVICE_LAST_LOGIN_USER: dict[str, str] = {}
 _ACCOUNTS_NAMES_CACHE: dict[str, tuple[float, list[str]]] = {}
 
@@ -1189,23 +1190,35 @@ def login_account(
                 continue
 
             if detect_wrong_credentials_banner(sc):
-                wrong_pass_retries += 1
                 last_login_ui_at = time.time()
+                if not typed_user:
+                    log_fn(
+                        fmt_log(
+                            device_id,
+                            f"[LOGIN] Màn hình cũ còn bảng báo sai TK/MK -> thoát game mở lại cho sạch form trước khi nhập {username}...",
+                        )
+                    )
+                    relaunch_tft_process(device_id)
+                    dirty_form_hits = 0
+                    time.sleep(10.0)
+                    continue
+                wrong_pass_retries += 1
                 log_fn(
                     fmt_log(
                         device_id,
-                        f"[LOGIN] Báo sai TK/MK cho {username} (lần {wrong_pass_retries}/2) -> bấm X đóng form xóa sạch ô nhập!",
+                        f"[LOGIN] Báo sai TK/MK cho {username} (lần {wrong_pass_retries}/2) -> thoát game mở lại cho sạch form!",
                     )
                 )
-                adb_tap(device_id, *POS_LOGIN_WEBVIEW_CLOSE)
-                time.sleep(2.5)
+                relaunch_tft_process(device_id)
                 if wrong_pass_retries >= 2:
+                    time.sleep(6.0)
                     return False
                 typed_user = False
                 typed_pass = False
                 submitted_at = 0.0
                 submit_clicks = 0
                 dirty_form_hits = 0
+                time.sleep(10.0)
                 continue
 
             stage_now = read_round_stage(sc)
@@ -1414,14 +1427,8 @@ def login_account(
                 if pos_u is None and pos_p is None and pos_arrow is not None and is_riot_login_webview(sc):
                     dirty_form_hits += 1
                     last_login_ui_at = time.time()
-                    if dirty_form_hits <= 3:
-                        log_fn(fmt_log(device_id, "[LOGIN] Form đăng nhập đang dính chữ cũ -> bấm X đóng & mở lại form trống..."))
-                        adb_tap(device_id, *POS_LOGIN_WEBVIEW_CLOSE)
-                    elif dirty_form_hits <= 5:
-                        log_fn(fmt_log(device_id, "[LOGIN] Nút X chưa đóng form -> gửi phím BACK để thoát WebView..."))
-                        adb_keyevent(device_id, 4)
-                    else:
-                        log_fn(fmt_log(device_id, "[LOGIN] Form WebView bị kẹt cứng -> khởi động lại TFT để làm sạch màn hình đăng nhập!"))
+                    if dirty_form_hits >= 2:
+                        log_fn(fmt_log(device_id, "[LOGIN] Form đăng nhập đang dính chữ cũ -> thoát game mở lại để làm sạch form!"))
                         relaunch_tft_process(device_id)
                         dirty_form_hits = 0
                         time.sleep(10.0)
@@ -1484,10 +1491,10 @@ def login_account(
                     last_login_ui_at = time.time()
                     if stuck_resets == 1:
                         if in_wv_stuck:
-                            log_fn(fmt_log(device_id, "[LOGIN] Màn hình WebView cũ treo >45s chưa thấy ô nhập -> bấm X + BACK để reset form!"))
-                            adb_tap(device_id, *POS_LOGIN_WEBVIEW_CLOSE)
-                            time.sleep(1.0)
-                            adb_keyevent(device_id, 4)
+                            log_fn(fmt_log(device_id, "[LOGIN] Màn hình WebView đăng nhập treo >45s -> thoát game mở lại cho sạch form!"))
+                            relaunch_tft_process(device_id)
+                            time.sleep(10.0)
+                            continue
                         else:
                             log_fn(fmt_log(device_id, "[LOGIN] Quá 90s chưa thấy nút Đăng nhập -> đưa TFT lên màn hình chính..."))
                             ensure_tft_foreground(device_id)
@@ -1508,20 +1515,28 @@ def login_account(
         if logged_in:
             with DEVICE_LOGIN_LOCKS_GUARD:
                 DEVICE_LOGIN_FAIL_STREAK.pop(device_id, None)
+                DEVICE_CAPTCHA_ALERT_AT.pop(device_id, None)
                 DEVICE_LAST_LOGIN_USER[device_id] = actual_logged_user or username
         elif not (stop_flag and stop_flag()):
             if entered_pengu or exited_tutorial:
                 with DEVICE_LOGIN_LOCKS_GUARD:
                     DEVICE_LOGIN_FAIL_STREAK.pop(device_id, None)
             else:
+                relaunch_tft_process(device_id)
+                should_count = typed_user or (time.time() - start_t >= 60.0)
                 streak_len = 0
                 recent_fails = ""
-                with DEVICE_LOGIN_LOCKS_GUARD:
-                    st_list = DEVICE_LOGIN_FAIL_STREAK.setdefault(device_id, [])
-                    st_list.append(username)
-                    streak_len = len(st_list)
-                    if streak_len >= 2 and streak_len % 2 == 0:
-                        recent_fails = ", ".join(st_list[-2:])
+                if should_count:
+                    with DEVICE_LOGIN_LOCKS_GUARD:
+                        st_list = DEVICE_LOGIN_FAIL_STREAK.setdefault(device_id, [])
+                        if not st_list or st_list[-1].lower() != username.lower():
+                            st_list.append(username)
+                        streak_len = len(st_list)
+                        last_alert = DEVICE_CAPTCHA_ALERT_AT.get(device_id, 0.0)
+                        if streak_len >= 2 and (time.time() - last_alert >= 600.0):
+                            recent_fails = ", ".join(st_list[-2:])
+                            DEVICE_CAPTCHA_ALERT_AT[device_id] = time.time()
+                            st_list.clear()
                 if recent_fails:
                     ts_now = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
                     tg_warn = (
@@ -1534,7 +1549,7 @@ def login_account(
                     log_fn(
                         fmt_log(
                             device_id,
-                            f"[LOGIN] Thất bại {streak_len} acc liên tiếp ({recent_fails}) -> đã gửi cảnh báo kiểm tra CAPTCHA qua Telegram!",
+                            f"[LOGIN] Thất bại {streak_len} acc liên tiếp ({recent_fails}) -> đã gửi 1 cảnh báo kiểm tra CAPTCHA qua Telegram (chờ 10p mới nhắc lại)!",
                         )
                     )
                     send_telegram_text(tg_warn, log_fn=log_fn, async_mode=True)
